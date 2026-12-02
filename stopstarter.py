@@ -1,43 +1,106 @@
 #!/usr/bin/env python3
 """
-YouTube Stream Scheduler with OBS WebSocket 5.x Integration
+YouTube Stream Scheduler with OBS WebSocket 5.x Integration  (v2 re-architecture)
+
+Drop-in compatible with the original layout:
+    <script_dir>/passwords/client_secrets.json   (OAuth "installed" client)
+    <script_dir>/passwords/passwords.txt         (YOUTUBE_REFRESH_TOKEN / OBS_WEBSOCKET_PORT / OBS_WEBSOCKET_PASSWORD)
+    <script_dir>/thumbnails/*.jpg|*.png           (random thumbnail per broadcast; reserve/ subdir ignored)
+    <script_dir>/script_files/stopstarter_description.txt
+
+What changed vs v1 (high level):
+  * Every HTTP call has a timeout + automatic retry/backoff (no more silent infinite hangs).
+  * OAuth tokens are refreshed proactively from `expires_in`, not reactively on 401.
+  * Real logging (timestamps) to console + rotating logs/stopstarter.log.
+  * No more exit(1): a failed go-live logs CRITICAL and returns to the loop.
+  * Robust WebSocket framing: buffered recv-exactly, fragmented frames, ping/pong/close,
+    correct 16-bit length boundary, and requestId correlation.
+  * ONE persistent liveStream is reused across broadcasts instead of orphaning a new
+    stream + RTMP key every cycle.
+  * Monitor stream disabled -> broadcasts transition ready->live directly; redundant
+    transitions are treated as success.
+  * Scheduler: fixed the invalid-second crash, removed the sleep(0) busy-wait, added a
+    fired-event dedupe guard, clean SIGTERM/SIGINT shutdown.
 """
 
+import os
+import sys
+import glob
 import json
 import time
-import socket
-import struct
-import hashlib
-import base64
-import random
-import requests
+import uuid
 import errno
+import base64
+import struct
+import socket
+import random
+import hashlib
+import logging
+import logging.handlers
 from datetime import datetime, timedelta, timezone, time as dt_time
-from dataclasses import dataclass
-from typing import List, Optional, Tuple
-import os
-import glob
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple, Any, Dict
+
+import requests
+from requests.adapters import HTTPAdapter
+
+try:  # urllib3 ships with requests; import path differs across versions
+    from urllib3.util.retry import Retry
+except Exception:  # pragma: no cover
+    from requests.packages.urllib3.util.retry import Retry  # type: ignore
 
 # ============================================================================
 # USER CONFIGURATION
 # ============================================================================
 
-LIVESTREAM_NAME = "LIVESTREAM"
+# New broadcasts are titled "<BROADCAST_NAME><TITLE_SEPARATOR>YYMMDDA" for the
+# 00:00 UTC start, "...YYMMDDB" for the 12:00 UTC start, and "...YYMMDD HH:MM"
+# for any other start time.
+BROADCAST_NAME = "LIVESTREAM"
+TITLE_SEPARATOR = " "
+# Names your broadcasts had before, so one still running under an old name is
+# picked up (and stopped on schedule) at start-up.
+PREVIOUS_BROADCAST_NAMES: List[str] = []
+# The persistent YouTube stream, the one whose key OBS sends to, is found by
+# this title. Changing it later means a new stream and a new key.
+STREAM_NAME = "LIVESTREAM"
 
-# Schedule sets: (STOP_TIME, START_TIME) in 24-hour format with leading zeros
+# Who can see each new broadcast: "public", "unlisted" or "private".
+BROADCAST_PRIVACY = "public"
+
+# Schedule sets: (STOP_TIME, START_TIME) in 24-hour UTC, leading zeros.
 SCHEDULE_SETS = [
-    ("11:55", "12:00"),
-    ("23:55", "00:00"),
+    ("11:56", "12:00"),
+    ("23:56", "00:00"),
 ]
 
-# Schedule timing tolerance in seconds
+# How close to the event time (seconds) before we fire it.
 SCHEDULE_TOLERANCE_SECONDS = 10
 
-# How many seconds before scheduled start time to begin going live
+# How many seconds before the top of the next minute the STOP event fires.
+# (STOP fires at stop_minute:(60 - START_EARLY_SECONDS).)
 START_EARLY_SECONDS = 2
+
+# How many seconds before the scheduled start the go-live API call is ISSUED.
+# YouTube's "transition to live" takes ~1-2s to complete, so a small lead lands
+# the stream on-air at (rather than before) the target time. Set to 0 to go live
+# a hair AFTER the target instead; increase if your transition runs slower.
+GO_LIVE_LEAD_SECONDS = 2
 
 # YouTube video category ID (25 = News & Politics; 28 = Science & Technology)
 YOUTUBE_CATEGORY_ID = "28"
+
+# Re-architecture toggles ----------------------------------------------------
+REUSE_STREAM = True            # reuse one persistent liveStream instead of creating new ones
+DISABLE_MONITOR_STREAM = True  # go ready->live directly (no testing stage)
+
+# Networking -----------------------------------------------------------------
+# (connect timeout, read timeout) seconds for every YouTube HTTP request.
+HTTP_TIMEOUT = (10, 30)
+# Seconds before actual access-token expiry to refresh proactively.
+TOKEN_REFRESH_SKEW = 90
+
+RTMP_SERVER_URL = "rtmp://a.rtmp.youtube.com/live2"
 
 # ============================================================================
 # FILE PATHS
@@ -48,6 +111,40 @@ CLIENT_SECRETS_FILE = os.path.join(SCRIPT_DIR, "passwords/client_secrets.json")
 PASSWORDS_FILE = os.path.join(SCRIPT_DIR, "passwords/passwords.txt")
 THUMBNAILS_DIR = os.path.join(SCRIPT_DIR, "thumbnails")
 DESCRIPTION_FILE = os.path.join(SCRIPT_DIR, "script_files/stopstarter_description.txt")
+LOG_DIR = os.path.join(SCRIPT_DIR, "logs")
+# Each broadcast that goes live is noted here (video id, title, when it went
+# live), one JSON line each, for anything else that wants to find the VODs.
+STREAMS_FILE = os.path.join(LOG_DIR, "streams.jsonl")
+
+# ============================================================================
+# LOGGING
+# ============================================================================
+
+log = logging.getLogger("stopstarter")
+
+
+def _setup_logging() -> None:
+    log.setLevel(logging.INFO)
+    fmt = logging.Formatter(
+        "%(asctime)s %(levelname)-7s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    )
+
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(fmt)
+    log.addHandler(console)
+
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        fileh = logging.handlers.RotatingFileHandler(
+            os.path.join(LOG_DIR, "stopstarter.log"),
+            maxBytes=2_000_000,
+            backupCount=5,
+        )
+        fileh.setFormatter(fmt)
+        log.addHandler(fileh)
+    except Exception as exc:  # logging must never crash the app
+        log.warning("File logging unavailable (%s); console only", exc)
+
 
 # ============================================================================
 # DATA STRUCTURES
@@ -55,1237 +152,1066 @@ DESCRIPTION_FILE = os.path.join(SCRIPT_DIR, "script_files/stopstarter_descriptio
 
 @dataclass
 class ScheduledEvent:
-    """Represents a scheduled event (START or STOP)"""
-    event_type: str  # "STOP" or "START"
-    time: dt_time
-    original_start_time: dt_time  # For START events, this is the actual broadcast time
-    
-    def get_next_occurrence(self, from_datetime: datetime) -> datetime:
-        """Get the next occurrence of this event after the given datetime"""
-        today_event = datetime.combine(from_datetime.date(), self.time, timezone.utc)
-        
-        if today_event > from_datetime:
-            return today_event
-        else:
-            # Event already passed today, return tomorrow's occurrence
-            return today_event + timedelta(days=1)
+    """A recurring daily STOP or START event (all times UTC)."""
+    event_type: str                 # "STOP" or "START"
+    time: dt_time                   # time-of-day this event fires
+    original_start_time: dt_time    # the broadcast's scheduled start time
 
-# ============================================================================
-# UTILITY FUNCTIONS
-# ============================================================================
+    def next_occurrence(self, from_dt: datetime) -> datetime:
+        """Next firing strictly after `from_dt`."""
+        today = datetime.combine(from_dt.date(), self.time, timezone.utc)
+        return today if today > from_dt else today + timedelta(days=1)
+
+
+def note_stream(broadcast_id: str, title: str, live_at: float) -> None:
+    """Append a live broadcast to STREAMS_FILE. Never lets a failure reach the scheduler."""
+    try:
+        os.makedirs(os.path.dirname(STREAMS_FILE), exist_ok=True)
+        with open(STREAMS_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"id": broadcast_id, "title": title, "live_at": live_at}) + "\n")
+    except Exception as exc:  # noqa: BLE001 -- only a note, never worth a scheduler crash
+        log.warning("Couldn't note broadcast %s: %s", broadcast_id, exc)
+
 
 def parse_time_string(time_str: str) -> Tuple[int, int]:
-    """Convert time string like '11:55' to (hour, minute) tuple"""
-    hour_str, minute_str = time_str.split(':')
-    return (int(hour_str), int(minute_str))
+    """'11:56' -> (11, 56)."""
+    hour_str, minute_str = time_str.split(":")
+    return int(hour_str), int(minute_str)
+
+
+def offset_time(base: dt_time, seconds: int) -> dt_time:
+    """Return base time-of-day shifted by `seconds`, rolling over safely.
+
+    Avoids the v1 bug where dt_time(h, m, 60 - START_EARLY_SECONDS) could build an
+    invalid second (>= 60) and raise ValueError.
+    """
+    anchor = datetime(2000, 1, 1, base.hour, base.minute, base.second, tzinfo=timezone.utc)
+    return (anchor + timedelta(seconds=seconds)).timetz().replace(tzinfo=None)
+
 
 # ============================================================================
 # PASSWORD MANAGER
 # ============================================================================
 
 class PasswordManager:
-    """Manages credentials from passwords file"""
-    
+    """key: value pairs from passwords.txt (# comments and blanks ignored)."""
+
     def __init__(self, passwords_file: str):
-        self.passwords = {}
-        self._load_passwords(passwords_file)
-    
-    def _load_passwords(self, file_path: str):
-        """Load passwords from file"""
+        self.passwords: Dict[str, str] = {}
+        self._load(passwords_file)
+
+    def _load(self, path: str) -> None:
         try:
-            with open(file_path, 'r') as f:
+            with open(path, "r") as f:
                 for line in f:
                     line = line.strip()
-                    if not line or line.startswith('#'):
+                    if not line or line.startswith("#") or ":" not in line:
                         continue
-                    if ':' in line:
-                        key, value = line.split(':', 1)
-                        self.passwords[key.strip()] = value.strip()
+                    key, value = line.split(":", 1)
+                    self.passwords[key.strip()] = value.strip()
         except FileNotFoundError:
-            print(f"Error: {file_path} not found")
+            log.error("passwords file not found: %s", path)
             raise
-        except Exception as e:
-            print(f"Error reading passwords file: {e}")
-            raise
-    
+
     def get(self, key: str) -> Optional[str]:
-        """Get password by key"""
         return self.passwords.get(key)
+
 
 # ============================================================================
 # YOUTUBE API CLIENT
 # ============================================================================
 
+class YouTubeError(Exception):
+    """Carries the YouTube API error reason so callers can branch on it."""
+
+    def __init__(self, status: int, reason: str, message: str):
+        super().__init__(f"HTTP {status} [{reason}] {message}")
+        self.status = status
+        self.reason = reason
+        self.message = message
+
+
 class YouTubeAPI:
-    """Handles all YouTube API interactions"""
-    
+    """YouTube Live API v3 client with token management and a persistent stream."""
+
+    TOKEN_URL = "https://oauth2.googleapis.com/token"
+    BASE = "https://www.googleapis.com/youtube/v3"
+    UPLOAD = "https://www.googleapis.com/upload/youtube/v3"
+
     def __init__(self, client_secrets_file: str, refresh_token: str):
         if not refresh_token:
-            raise ValueError("YouTube refresh token cannot be None or empty")
-            
-        self.client_secrets_file = client_secrets_file
+            raise ValueError("YouTube refresh token cannot be empty")
+
         self.refresh_token = refresh_token
-        self.access_token = None
-        self._load_client_secrets()
-    
-    def _load_client_secrets(self):
-        """Load OAuth client secrets"""
-        with open(self.client_secrets_file, 'r') as f:
+        self.access_token: Optional[str] = None
+        self.token_expiry: float = 0.0  # epoch seconds
+
+        self._load_client_secrets(client_secrets_file)
+        self.session = self._build_session()
+
+        # Persistent stream state (re-architecture).
+        self.stream_id: Optional[str] = None
+        self.stream_key: Optional[str] = None
+
+    # -- setup ---------------------------------------------------------------
+
+    def _load_client_secrets(self, path: str) -> None:
+        with open(path, "r") as f:
             secrets = json.load(f)
-            client_info = secrets.get('installed', secrets.get('web', {}))
-            self.client_id = client_info['client_id']
-            self.client_secret = client_info['client_secret']
-    
-    def refresh_access_token(self) -> bool:
-        """Get a fresh access token using the refresh token"""
-        url = "https://oauth2.googleapis.com/token"
+        info = secrets.get("installed", secrets.get("web", {}))
+        self.client_id = info["client_id"]
+        self.client_secret = info["client_secret"]
+
+    @staticmethod
+    def _build_session() -> requests.Session:
+        session = requests.Session()
+        retry = Retry(
+            total=4,
+            connect=4,
+            read=4,
+            backoff_factor=1.5,                       # 0, 1.5, 3, 6s ...
+            status_forcelist=(500, 502, 503, 504),    # transient server errors
+            allowed_methods=frozenset(["GET", "POST", "PUT"]),
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        session.mount("https://", adapter)
+        return session
+
+    # -- auth ----------------------------------------------------------------
+
+    def _refresh_token(self) -> bool:
         data = {
             "client_id": self.client_id,
             "client_secret": self.client_secret,
             "refresh_token": self.refresh_token,
-            "grant_type": "refresh_token"
+            "grant_type": "refresh_token",
         }
-        
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            token_data = response.json()
-            self.access_token = token_data['access_token']
-            print("Successfully refreshed YouTube API access token")
+            resp = self.session.post(self.TOKEN_URL, data=data, timeout=HTTP_TIMEOUT)
+            resp.raise_for_status()
+            tok = resp.json()
+            self.access_token = tok["access_token"]
+            self.token_expiry = time.time() + int(tok.get("expires_in", 3600))
+            log.info("Refreshed YouTube access token (valid ~%ss)", tok.get("expires_in", "?"))
             return True
-        except requests.RequestException as e:
-            print(f"Error refreshing access token: {e}")
-            if hasattr(e, 'response') and e.response:
-                print(f"Response: {e.response.text}")
+        except requests.RequestException as exc:
+            log.error("Token refresh failed: %s", exc)
+            if getattr(exc, "response", None) is not None:
+                log.error("Response: %s", exc.response.text)
             return False
-    
-    def _make_api_request(self, url: str, method: str = 'GET', params: dict = None, data: dict = None):
-        """Make authenticated API request with automatic token refresh"""
-        if not self.access_token:
-            if not self.refresh_access_token():
-                return None
-        
-        headers = {
-            'Authorization': f'Bearer {self.access_token}',
-            'Content-Type': 'application/json'
-        }
-        
+
+    def _ensure_token(self) -> bool:
+        if self.access_token and time.time() < (self.token_expiry - TOKEN_REFRESH_SKEW):
+            return True
+        return self._refresh_token()
+
+    # -- core request --------------------------------------------------------
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        params: Optional[dict] = None,
+        json_body: Optional[dict] = None,
+        files: Optional[dict] = None,
+        _retry_auth: bool = True,
+    ) -> Optional[dict]:
+        """Authenticated request. Returns parsed JSON ({} for empty bodies),
+        or None on a handled failure. Raises YouTubeError for API errors that
+        carry a reason the caller may want to branch on."""
+        if not self._ensure_token():
+            return None
+
+        headers = {"Authorization": f"Bearer {self.access_token}"}
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
+
         try:
-            if method == 'GET':
-                response = requests.get(url, headers=headers, params=params)
-            elif method == 'POST':
-                if data:
-                    response = requests.post(url, headers=headers, params=params, json=data)
-                else:
-                    response = requests.post(url, headers=headers, params=params)
-            elif method == 'PUT':
-                if data:
-                    response = requests.put(url, headers=headers, params=params, json=data)
-                else:
-                    response = requests.put(url, headers=headers, params=params)
-            else:
-                raise ValueError(f"Unsupported HTTP method: {method}")
-            
-            response.raise_for_status()
-            return response.json()
-            
-        except requests.HTTPError as e:
-            if e.response.status_code == 401:
-                print("Access token expired, refreshing...")
-                if self.refresh_access_token():
-                    return self._make_api_request(url, method, params, data)
-            
-            print(f"API request failed: HTTP {e.response.status_code}")
-            print(f"Response: {e.response.text}")
+            resp = self.session.request(
+                method,
+                url,
+                headers=headers,
+                params=params,
+                json=json_body,
+                files=files,
+                timeout=HTTP_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            log.error("Network error on %s %s: %s", method, url, exc)
             return None
-        except Exception as e:
-            print(f"Error making API request: {e}")
+
+        if resp.status_code == 401 and _retry_auth:
+            log.info("401 received; forcing token refresh and retrying once")
+            self.access_token = None
+            if self._refresh_token():
+                return self._request(method, url, params, json_body, files, _retry_auth=False)
             return None
-    
+
+        if not resp.ok:
+            reason, message = self._parse_error(resp)
+            raise YouTubeError(resp.status_code, reason, message)
+
+        if not resp.content:
+            return {}
+        try:
+            return resp.json()
+        except ValueError:
+            return {}
+
+    @staticmethod
+    def _parse_error(resp: requests.Response) -> Tuple[str, str]:
+        try:
+            err = resp.json().get("error", {})
+            message = err.get("message", resp.text)
+            errors = err.get("errors") or []
+            reason = errors[0].get("reason", "") if errors else err.get("status", "")
+            return reason, message
+        except ValueError:
+            return "", resp.text
+
+    def _safe(self, *args, **kwargs) -> Optional[dict]:
+        """_request wrapper that logs YouTubeError and returns None (for callers
+        that don't need the reason)."""
+        try:
+            return self._request(*args, **kwargs)
+        except YouTubeError as exc:
+            log.error("YouTube API error: %s", exc)
+            return None
+
+    # -- broadcasts ----------------------------------------------------------
+
     def list_live_broadcasts(self) -> List[dict]:
-        """List all current live broadcasts"""
-        url = "https://www.googleapis.com/youtube/v3/liveBroadcasts"
-        params = {
-            "part": "id,snippet,status",
-            "mine": "true"
-        }
-        
-        response = self._make_api_request(url, params=params)
-        if response:
-            return response.get('items', [])
-        return []
-    
-    def find_test_stream(self) -> Optional[dict]:
-        """Find and return the broadcast with LIVESTREAM_NAME in title"""
-        broadcasts = self.list_live_broadcasts()
-        
-        for broadcast in broadcasts:
-            title = broadcast['snippet']['title']
-            status = broadcast['status']['lifeCycleStatus']
-            
-            if LIVESTREAM_NAME in title:
-                if status in ['created', 'ready', 'testing', 'live']:
-                    print(f"Found existing stream: {title}")
-                    print(f"  ID: {broadcast['id']}")
-                    print(f"  Status: {status}")
-                    return broadcast
-        
+        resp = self._safe("GET", f"{self.BASE}/liveBroadcasts",
+                           params={"part": "id,snippet,status", "mine": "true",
+                                   "maxResults": "50"})
+        return resp.get("items", []) if resp else []
+
+    def find_managed_broadcast(self) -> Optional[dict]:
+        """Find an active broadcast with our name (or an earlier one) to adopt on startup."""
+        for b in self.list_live_broadcasts():
+            title = b.get("snippet", {}).get("title", "")
+            status = b.get("status", {}).get("lifeCycleStatus", "")
+            ours = any(name in title for name in [BROADCAST_NAME] + PREVIOUS_BROADCAST_NAMES)
+            if ours and status in ("created", "ready", "testing", "live"):
+                log.info("Adopting existing broadcast '%s' (%s) id=%s", title, status, b["id"])
+                return b
         return None
-    
-    def create_broadcast(self, title: str, start_time: datetime, category_id: str = '25') -> Optional[str]:
-        """Create a new broadcast and bind a stream to it"""
-        # Create broadcast
-        url = "https://www.googleapis.com/youtube/v3/liveBroadcasts"
-        
-        broadcast_data = {
+
+    def _load_description(self) -> str:
+        try:
+            with open(DESCRIPTION_FILE, "r") as f:
+                return f.read()
+        except FileNotFoundError:
+            log.warning("Description file missing: %s", DESCRIPTION_FILE)
+            return "Live stream"
+
+    def create_broadcast(self, title: str, start_time: datetime,
+                         category_id: str = YOUTUBE_CATEGORY_ID) -> Optional[str]:
+        """Create a broadcast, set metadata/thumbnail, and bind the persistent stream."""
+        content_details = {
+            "enableAutoStart": False,
+            "enableAutoStop": False,
+            "enableDvr": True,
+            "recordFromStart": True,
+            "startWithSlate": False,
+        }
+        if DISABLE_MONITOR_STREAM:
+            content_details["monitorStream"] = {"enableMonitorStream": False}
+
+        body = {
             "snippet": {
                 "title": title,
                 "scheduledStartTime": start_time.isoformat(),
-                "categoryId": category_id
+                "categoryId": category_id,
             },
             "status": {
-                "privacyStatus": "public",
-                "selfDeclaredMadeForKids": False
+                "privacyStatus": BROADCAST_PRIVACY,
+                "selfDeclaredMadeForKids": False,
             },
-            "contentDetails": {
-                "enableAutoStart": False,
-                "enableAutoStop": False,
-                "enableDvr": True,
-                "recordFromStart": True,
-                "startWithSlate": False
-            }
+            "contentDetails": content_details,
         }
-        
-        params = {"part": "snippet,status,contentDetails"}
-        response = self._make_api_request(url, method='POST', params=params, data=broadcast_data)
-        
-        if not response:
+        resp = self._safe("POST", f"{self.BASE}/liveBroadcasts",
+                          params={"part": "snippet,status,contentDetails"}, json_body=body)
+        if not resp:
             return None
-        
-        broadcast_id = response['id']
-        print(f"Created broadcast: {title}")
-        print(f"  Broadcast ID: {broadcast_id}")
-        
-        # Load and set description
-        try:
-            with open(DESCRIPTION_FILE, 'r') as f:
-                description = f.read()
-        except FileNotFoundError:
-            print(f"Description file not found: {DESCRIPTION_FILE}")
-            description = "Live stream description goes here"
-        
-        self._update_broadcast_metadata(broadcast_id, description, title, start_time.isoformat())
-        
-        # Create and bind stream
-        stream_id, stream_key = self.create_stream(title)
-        if not stream_id:
+
+        broadcast_id = resp["id"]
+        log.info("Created broadcast '%s' id=%s", title, broadcast_id)
+
+        self._update_metadata(broadcast_id, title, start_time.isoformat(), self._load_description())
+        self._upload_random_thumbnail(broadcast_id)
+
+        if not self.ensure_stream():
+            log.error("No stream available to bind")
             return None
-        
-        # Store the stream ID and key for later use
-        self.current_stream_id = stream_id
-        self.current_stream_key = stream_key
-        
-        if not self.bind_stream_to_broadcast(broadcast_id, stream_id):
+        if not self.bind_stream(broadcast_id, self.stream_id):
             return None
-        
         return broadcast_id
-    
-    def _update_broadcast_metadata(self, broadcast_id: str, description: str, title: str, scheduled_start_time: str):
-        """Update broadcast with description and random thumbnail"""
-        # Update description (requires all required snippet fields)
-        url = "https://www.googleapis.com/youtube/v3/liveBroadcasts"
-        params = {
-            "part": "snippet",
-            "id": broadcast_id
-        }
-        
-        broadcast_data = {
+
+    def _update_metadata(self, broadcast_id: str, title: str,
+                         scheduled_start: str, description: str) -> None:
+        body = {
             "id": broadcast_id,
             "snippet": {
                 "title": title,
-                "scheduledStartTime": scheduled_start_time,
-                "description": description
-            }
-        }
-        
-        response = self._make_api_request(url, method='PUT', params=params, data=broadcast_data)
-        if response:
-            print(f"Updated broadcast description")
-        else:
-            print(f"Warning: Failed to update broadcast description")
-        
-        # Upload random thumbnail
-        self._upload_random_thumbnail(broadcast_id)
-    
-    def _upload_random_thumbnail(self, broadcast_id: str) -> bool:
-        """Upload a random thumbnail from the thumbnails directory"""
-        try:
-            # Get list of image files
-            thumbnail_files = []
-            for ext in ['*.jpg', '*.jpeg', '*.png']:
-                thumbnail_files.extend(glob.glob(os.path.join(THUMBNAILS_DIR, ext)))
-            
-            if not thumbnail_files:
-                print(f"No thumbnail files found in {THUMBNAILS_DIR}")
-                return False
-            
-            # Select random thumbnail
-            thumbnail_path = random.choice(thumbnail_files)
-            print(f"Selected thumbnail: {os.path.basename(thumbnail_path)}")
-            
-            # Upload thumbnail
-            url = f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set"
-            params = {"videoId": broadcast_id}
-            
-            if not self.access_token:
-                if not self.refresh_access_token():
-                    return False
-            
-            headers = {
-                'Authorization': f'Bearer {self.access_token}'
-            }
-            
-            with open(thumbnail_path, 'rb') as f:
-                files = {'file': f}
-                response = requests.post(url, headers=headers, params=params, files=files)
-                response.raise_for_status()
-                print("Successfully uploaded thumbnail")
-                return True
-                
-        except Exception as e:
-            print(f"Error uploading thumbnail: {e}")
-            return False
-    
-    def end_broadcast(self, broadcast_id: str) -> bool:
-        """End a broadcast by transitioning to complete status"""
-        url = "https://www.googleapis.com/youtube/v3/liveBroadcasts/transition"
-        params = {
-            "part": "status",
-            "broadcastStatus": "complete",
-            "id": broadcast_id
-        }
-        
-        response = self._make_api_request(url, method='POST', params=params)
-        if response:
-            print(f"Successfully ended Youtube broadcast: {broadcast_id}")
-            return True
-        else:
-            print(f"Failed to end broadcast: {broadcast_id}")
-            return False
-    
-    def create_stream(self, title: str) -> Tuple[Optional[str], Optional[str]]:
-        """Create a new liveStream resource"""
-        url = "https://www.googleapis.com/youtube/v3/liveStreams"
-        
-        stream_data = {
-            "snippet": {
-                "title": title
+                "scheduledStartTime": scheduled_start,
+                "description": description,
             },
-            "cdn": {
-                "frameRate": "variable",
-                "ingestionType": "rtmp",
-                "resolution": "variable"
-            }
         }
-        
-        params = {"part": "snippet,cdn"}
-        response = self._make_api_request(url, method='POST', params=params, data=stream_data)
-        
-        if response:
-            stream_id = response['id']
-            stream_key = response['cdn']['ingestionInfo']['streamName']
-            print(f"Created stream: {title} [ID: {stream_id}]")
-            return stream_id, stream_key
-        else:
-            print(f"Failed to create stream: {title}")
-            return None, None
-    
-    def bind_stream_to_broadcast(self, broadcast_id: str, stream_id: str) -> bool:
-        """Bind a stream to a broadcast"""
-        url = "https://www.googleapis.com/youtube/v3/liveBroadcasts/bind"
-        params = {
-            "part": "id,contentDetails",
-            "id": broadcast_id,
-            "streamId": stream_id
-        }
-        
-        response = self._make_api_request(url, method='POST', params=params)
-        if response:
-            print(f"Successfully bound stream {stream_id} to broadcast {broadcast_id}")
-            return True
-        else:
-            print(f"Failed to bind stream to broadcast")
+        resp = self._safe("PUT", f"{self.BASE}/liveBroadcasts",
+                          params={"part": "snippet", "id": broadcast_id}, json_body=body)
+        log.info("Description %s", "updated" if resp else "update FAILED")
+
+    def _upload_random_thumbnail(self, broadcast_id: str) -> bool:
+        files = []
+        for ext in ("*.jpg", "*.jpeg", "*.png"):
+            files.extend(glob.glob(os.path.join(THUMBNAILS_DIR, ext)))
+        if not files:
+            log.warning("No thumbnails in %s", THUMBNAILS_DIR)
             return False
-    
-    def wait_for_stream_active(self, stream_id: str, max_wait_seconds: int = 240) -> bool:
-        """Wait for YouTube to detect the stream as active"""
-        print(f"Waiting for stream {stream_id} to become active...")
-        
-        for attempt in range(max_wait_seconds // 10):
-            url = "https://www.googleapis.com/youtube/v3/liveStreams"
-            params = {
-                "part": "status",
-                "id": stream_id
-            }
-            
-            response = self._make_api_request(url, params=params)
-            if response and response.get('items'):
-                stream_status = response['items'][0].get('status', {}).get('streamStatus')
-                print(f"Stream status: {stream_status} (attempt {attempt + 1})")
-                
-                if stream_status == 'active':
-                    print("Stream is now active!")
-                    return True
-            
-            if attempt < (max_wait_seconds // 10) - 1:
-                time.sleep(10)
-        
-        print(f"Stream did not become active within {max_wait_seconds} seconds")
-        return False
-    
-    def transition_broadcast(self, broadcast_id: str, target_status: str) -> bool:
-        """Transition broadcast to specified status"""
-        url = "https://www.googleapis.com/youtube/v3/liveBroadcasts/transition"
-        params = {
-            "part": "status",
-            "broadcastStatus": target_status,
-            "id": broadcast_id
-        }
-        
-        response = self._make_api_request(url, method='POST', params=params)
-        if response:
-            print(f"Successfully transitioned broadcast to {target_status}: {broadcast_id}")
-            return True
-        else:
-            print(f"Failed to transition broadcast to {target_status}: {broadcast_id}")
+
+        path = random.choice(files)
+        log.info("Thumbnail: %s", os.path.basename(path))
+        if not self._ensure_token():
             return False
-    
-    def start_broadcast(self, broadcast_id: str) -> bool:
-        """Start a broadcast by transitioning to live status"""
-        url = "https://www.googleapis.com/youtube/v3/liveBroadcasts/transition"
-        params = {
-            "part": "status",
-            "broadcastStatus": "live",
-            "id": broadcast_id
-        }
-        
-        response = self._make_api_request(url, method='POST', params=params)
-        if response:
-            print(f"Successfully started broadcast: {broadcast_id}")
+        try:
+            with open(path, "rb") as f:
+                resp = self.session.post(
+                    f"{self.UPLOAD}/thumbnails/set",
+                    headers={"Authorization": f"Bearer {self.access_token}"},
+                    params={"videoId": broadcast_id},
+                    files={"file": f},
+                    timeout=HTTP_TIMEOUT,
+                )
+            resp.raise_for_status()
+            log.info("Thumbnail uploaded")
             return True
-        else:
-            print(f"Failed to start broadcast: {broadcast_id}")
+        except requests.RequestException as exc:
+            log.error("Thumbnail upload failed: %s", exc)
             return False
-    
+
+    def end_broadcast(self, broadcast_id: str) -> bool:
+        return self.transition(broadcast_id, "complete")
+
+    def transition(self, broadcast_id: str, target: str) -> bool:
+        """Transition a broadcast. redundantTransition counts as success."""
+        try:
+            resp = self._request(
+                "POST", f"{self.BASE}/liveBroadcasts/transition",
+                params={"part": "status", "broadcastStatus": target, "id": broadcast_id},
+            )
+            if resp is not None:
+                log.info("Transitioned broadcast %s -> %s", broadcast_id, target)
+                return True
+            return False
+        except YouTubeError as exc:
+            if exc.reason == "redundantTransition":
+                log.info("Broadcast %s already in/at %s (redundant)", broadcast_id, target)
+                return True
+            log.error("Transition %s -> %s failed: %s", broadcast_id, target, exc)
+            return False
+
     def get_broadcast_status(self, broadcast_id: str) -> Optional[str]:
-        """Get current broadcast lifecycle status"""
-        url = "https://www.googleapis.com/youtube/v3/liveBroadcasts"
-        params = {
-            "part": "status",
-            "id": broadcast_id
+        resp = self._safe("GET", f"{self.BASE}/liveBroadcasts",
+                          params={"part": "status", "id": broadcast_id})
+        items = resp.get("items", []) if resp else []
+        return items[0]["status"]["lifeCycleStatus"] if items else None
+
+    # -- streams (persistent) ------------------------------------------------
+
+    def list_streams(self) -> List[dict]:
+        resp = self._safe("GET", f"{self.BASE}/liveStreams",
+                          params={"part": "id,snippet,cdn,status", "mine": "true",
+                                  "maxResults": "50"})
+        return resp.get("items", []) if resp else []
+
+    def ensure_stream(self) -> bool:
+        """Make sure self.stream_id/key point at a usable liveStream.
+
+        Reuses an existing stream titled STREAM_NAME when REUSE_STREAM is on;
+        otherwise (or if none found) creates a fresh one.
+        """
+        if self.stream_id and self.stream_key:
+            return True
+
+        if REUSE_STREAM:
+            for s in self.list_streams():
+                if s.get("snippet", {}).get("title") == STREAM_NAME:
+                    self.stream_id = s["id"]
+                    self.stream_key = s["cdn"]["ingestionInfo"]["streamName"]
+                    log.info("Reusing persistent stream id=%s", self.stream_id)
+                    return True
+
+        return self._create_stream(STREAM_NAME)
+
+    def _create_stream(self, title: str) -> bool:
+        body = {
+            "snippet": {"title": title},
+            "cdn": {"frameRate": "variable", "ingestionType": "rtmp",
+                    "resolution": "variable"},
         }
-        
-        response = self._make_api_request(url, params=params)
-        if response and response.get('items'):
-            return response['items'][0]['status']['lifeCycleStatus']
-        return None
+        resp = self._safe("POST", f"{self.BASE}/liveStreams",
+                          params={"part": "snippet,cdn"}, json_body=body)
+        if not resp:
+            log.error("Failed to create stream")
+            return False
+        self.stream_id = resp["id"]
+        self.stream_key = resp["cdn"]["ingestionInfo"]["streamName"]
+        log.info("Created stream '%s' id=%s", title, self.stream_id)
+        return True
+
+    def bind_stream(self, broadcast_id: str, stream_id: str) -> bool:
+        resp = self._safe("POST", f"{self.BASE}/liveBroadcasts/bind",
+                          params={"part": "id,contentDetails", "id": broadcast_id,
+                                  "streamId": stream_id})
+        if resp:
+            log.info("Bound stream %s -> broadcast %s", stream_id, broadcast_id)
+            return True
+        log.error("Failed to bind stream to broadcast")
+        return False
+
+    def wait_for_stream_active(self, stream_id: str, max_wait: int = 240) -> bool:
+        log.info("Waiting for stream %s to go active...", stream_id)
+        deadline = time.time() + max_wait
+        attempt = 0
+        while time.time() < deadline:
+            attempt += 1
+            resp = self._safe("GET", f"{self.BASE}/liveStreams",
+                              params={"part": "status", "id": stream_id})
+            items = resp.get("items", []) if resp else []
+            status = items[0].get("status", {}).get("streamStatus") if items else None
+            log.info("Stream status: %s (attempt %d)", status, attempt)
+            if status == "active":
+                return True
+            time.sleep(10)
+        log.error("Stream not active within %ss", max_wait)
+        return False
+
 
 # ============================================================================
-# OBS WEBSOCKET CLIENT
+# OBS WEBSOCKET 5.x CLIENT
 # ============================================================================
 
 class OBSWebSocket:
-    """
-    Handles OBS WebSocket 5.x communication
-    
-    Design considerations:
-    - Stream stop operations use fire-and-forget to avoid waiting for responses
-    - Connection drops during stop are expected and handled gracefully
-    - Automatic reconnection when connection is lost
-    """
-    
-    def __init__(self, host: str = 'localhost', port: int = None, password: str = ""):
+    """Minimal, robust OBS WebSocket 5.x client (no external deps)."""
+
+    OP_HELLO = 0
+    OP_IDENTIFY = 1
+    OP_IDENTIFIED = 2
+    OP_REQUEST = 6
+    OP_REQUEST_RESPONSE = 7
+    OP_EVENT = 5
+
+    def __init__(self, host: str = "localhost", port: Optional[int] = None, password: str = ""):
         self.host = host
         self.port = int(port) if port is not None else None
-        self.password = password
-        self.socket = None
+        self.password = password or ""
+        self.socket: Optional[socket.socket] = None
         self.authenticated = False
-    
-    def _is_connection_error(self, error: Exception) -> bool:
-        """Check if an error indicates a broken connection"""
-        if isinstance(error, (BrokenPipeError, ConnectionResetError)):
+        self._recv_buf = b""
+        self._message = b""               # a message arriving in several frames
+
+    # -- error classification ------------------------------------------------
+
+    @staticmethod
+    def _is_conn_error(exc: Exception) -> bool:
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
             return True
-        if isinstance(error, OSError):
-            # Check for specific errno values
-            if hasattr(error, 'errno') and error.errno in (
-                errno.EPIPE,      # Broken pipe
-                errno.ECONNRESET, # Connection reset by peer
-                errno.ENOTCONN,   # Socket is not connected
-                errno.ESHUTDOWN   # Cannot send after transport endpoint shutdown
-            ):
-                return True
+        if isinstance(exc, OSError) and getattr(exc, "errno", None) in (
+            errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN, errno.ESHUTDOWN,
+        ):
+            return True
         return False
-    
+
+    # -- connect / handshake -------------------------------------------------
+
     def connect(self) -> bool:
-        """Connect and authenticate to OBS WebSocket 5.x"""
+        self.close()
+        self._recv_buf = b""
+        self._message = b""
         try:
-            # Close existing connection if any
-            if self.socket:
-                try:
-                    self.socket.close()
-                except:
-                    pass
-            
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.socket.settimeout(10)
             self.socket.connect((self.host, self.port))
-            
-            # WebSocket handshake
-            key = base64.b64encode(bytes([random.randint(0, 255) for _ in range(16)])).decode()
+
+            key = base64.b64encode(bytes(random.randint(0, 255) for _ in range(16))).decode()
             handshake = (
-                f"GET / HTTP/1.1\r\n"
+                "GET / HTTP/1.1\r\n"
                 f"Host: {self.host}:{self.port}\r\n"
-                f"Upgrade: websocket\r\n"
-                f"Connection: Upgrade\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {key}\r\n"
-                f"Sec-WebSocket-Version: 13\r\n"
-                f"\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
             )
-            
-            self.socket.send(handshake.encode())
-            
-            # Read handshake response
-            handshake_response = b""
-            while b"\r\n\r\n" not in handshake_response:
+            self.socket.sendall(handshake.encode())
+
+            resp = b""
+            while b"\r\n\r\n" not in resp:
                 chunk = self.socket.recv(1024)
                 if not chunk:
                     break
-                handshake_response += chunk
-            
-            try:
-                response = handshake_response.decode('utf-8', errors='ignore')
-            except UnicodeDecodeError:
-                response_lines = handshake_response.split(b'\r\n')
-                response = response_lines[0].decode('utf-8', errors='ignore')
-            
-            if "101 Switching Protocols" not in response:
-                raise Exception(f"WebSocket handshake failed: {response}")
-            
-            # Handle OBS WebSocket 5.x authentication
-            hello_msg = self._receive_message()
-            if hello_msg and hello_msg.get('op') == 0:  # Hello message
-                auth_data = hello_msg.get('d', {}).get('authentication')
-                
-                if auth_data and self.password:
-                    # Authenticate
-                    challenge = auth_data.get('challenge', '')
-                    salt = auth_data.get('salt', '')
-                    
-                    # Generate auth response
-                    secret_hash = hashlib.sha256((self.password + salt).encode()).digest()
-                    secret_string = base64.b64encode(secret_hash).decode()
-                    auth_hash = hashlib.sha256((secret_string + challenge).encode()).digest()
-                    auth_string = base64.b64encode(auth_hash).decode()
-                    
-                    identify_msg = {
-                        "op": 1,  # Identify
-                        "d": {
-                            "rpcVersion": 1,
-                            "authentication": auth_string
-                        }
-                    }
-                else:
-                    # No authentication required
-                    identify_msg = {
-                        "op": 1,  # Identify
-                        "d": {
-                            "rpcVersion": 1
-                        }
-                    }
-                
-                self._send_message(identify_msg)
-                
-                # Wait for Identified message
-                identified_msg = self._receive_message()
-                if identified_msg and identified_msg.get('op') == 2:  # Identified
-                    self.authenticated = True
-                    print("Connected to OBS WebSocket successfully")
-                    return True
-            
+                resp += chunk
+            resp, _, leftover = resp.partition(b"\r\n\r\n")
+            if b"101 Switching Protocols" not in resp:
+                raise ConnectionError(f"WebSocket handshake failed: {resp[:120]!r}")
+            self._recv_buf = leftover     # OBS's Hello can share a read with the reply
+
+            hello = self._receive_json(timeout=10)
+            if not hello or hello.get("op") != self.OP_HELLO:
+                raise ConnectionError("No Hello from OBS")
+
+            ident = {"op": self.OP_IDENTIFY, "d": {"rpcVersion": 1}}
+            auth = hello.get("d", {}).get("authentication")
+            if auth and self.password:
+                secret = base64.b64encode(
+                    hashlib.sha256((self.password + auth["salt"]).encode()).digest()
+                ).decode()
+                ident["d"]["authentication"] = base64.b64encode(
+                    hashlib.sha256((secret + auth["challenge"]).encode()).digest()
+                ).decode()
+            self._send_json(ident)
+
+            identified = self._receive_json(timeout=10)
+            if identified and identified.get("op") == self.OP_IDENTIFIED:
+                self.authenticated = True
+                log.info("Connected to OBS WebSocket")
+                return True
+            log.error("OBS did not send Identified (got %s)", identified)
             return False
-            
-        except Exception as e:
-            print(f"Error connecting to OBS: {e}")
+        except Exception as exc:
+            log.error("OBS connect error: %s", exc)
+            self.authenticated = False
             return False
-    
-    def _send_message(self, message_data: dict):
-        """Send WebSocket message with proper framing"""
-        message = json.dumps(message_data)
-        message_bytes = message.encode('utf-8')
-        
-        frame = bytearray()
-        frame.append(0x81)  # Text frame, final
-        
-        msg_len = len(message_bytes)
-        if msg_len < 126:
-            frame.append(msg_len | 0x80)  # Set mask bit
-        elif msg_len < 65516:
+
+    # -- framing -------------------------------------------------------------
+
+    def _fill(self, n: int) -> None:
+        """Read until the buffer holds at least n bytes, or raise. Nothing is
+        taken out here, so a timeout part-way through a frame loses nothing."""
+        while len(self._recv_buf) < n:
+            chunk = self.socket.recv(4096)
+            if not chunk:
+                raise ConnectionError("socket closed by peer")
+            self._recv_buf += chunk
+
+    def _read_frame(self) -> Optional[Tuple[bool, int, bytes]]:
+        """Read one WebSocket frame -> (final, opcode, payload). None on close."""
+        self._fill(2)
+        b0, b1 = self._recv_buf[0], self._recv_buf[1]
+        final = (b0 & 0x80) != 0
+        opcode = b0 & 0x0F
+        masked = (b1 & 0x80) != 0
+        length = b1 & 0x7F
+        head = 2
+        if length == 126:
+            self._fill(4)
+            length = struct.unpack(">H", self._recv_buf[2:4])[0]
+            head = 4
+        elif length == 127:
+            self._fill(10)
+            length = struct.unpack(">Q", self._recv_buf[2:10])[0]
+            head = 10
+        start = head + (4 if masked else 0)
+        self._fill(start + length)
+        payload = self._recv_buf[start:start + length]
+        if masked:
+            mask = self._recv_buf[head:start]
+            payload = bytes(p ^ mask[i % 4] for i, p in enumerate(payload))
+        self._recv_buf = self._recv_buf[start + length:]
+
+        if opcode == 0x8:          # close
+            return None
+        if opcode == 0x9:          # ping -> pong
+            self._send_frame(0xA, payload)
+        return (final, opcode, payload)
+
+    def _receive_json(self, timeout: float = 5.0) -> Optional[dict]:
+        """Return the next text-frame JSON message, or None on timeout/close."""
+        try:
+            self.socket.settimeout(timeout)
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                frame = self._read_frame()
+                if frame is None:                 # close
+                    self.authenticated = False
+                    return None
+                final, opcode, payload = frame
+                if opcode in (0x9, 0xA):           # ping/pong -> keep waiting
+                    continue
+                if opcode in (0x0, 0x1, 0x2):      # continuation / text / binary
+                    self._message += payload
+                    if not final:                  # more frames of this message to come
+                        continue
+                    message, self._message = self._message, b""
+                    try:
+                        return json.loads(message.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        return None
+            return None
+        except socket.timeout:
+            return None
+        except Exception as exc:
+            # Any other socket error (a reset, or a socket closed on our side)
+            # means the connection is gone. Saying so stops callers waiting on it.
+            if self._is_conn_error(exc) or isinstance(exc, (OSError, AttributeError)):
+                self.authenticated = False
+            return None
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        frame = bytearray([0x80 | opcode])
+        n = len(payload)
+        if n < 126:
+            frame.append(n | 0x80)
+        elif n < 65536:                            # correct 16-bit boundary
             frame.append(126 | 0x80)
-            frame.extend(struct.pack('>H', msg_len))
+            frame.extend(struct.pack(">H", n))
         else:
             frame.append(127 | 0x80)
-            frame.extend(struct.pack('>Q', msg_len))
-        
-        # Add masking key
-        mask_key = bytes([random.randint(0, 255) for _ in range(4)])
-        frame.extend(mask_key)
-        
-        # Mask payload
-        for i, byte in enumerate(message_bytes):
-            frame.append(byte ^ mask_key[i % 4])
-        
-        self.socket.send(bytes(frame))
-    
-    def _receive_message(self) -> Optional[dict]:
-        """Receive and parse WebSocket message"""
-        try:
-            self.socket.settimeout(5)
-            response_data = self.socket.recv(4096)
-            
-            if len(response_data) < 2:
-                return None
-            
-            # Parse WebSocket frame header
-            first_byte = response_data[0]
-            second_byte = response_data[1]
-            
-            # Extract payload length
-            payload_len = second_byte & 0x7F
-            mask_bit = (second_byte & 0x80) != 0
-            
-            header_length = 2
-            
-            if payload_len == 126:
-                if len(response_data) < 4:
-                    return None
-                payload_len = struct.unpack('>H', response_data[2:4])[0]
-                header_length = 4
-            elif payload_len == 127:
-                if len(response_data) < 10:
-                    return None
-                payload_len = struct.unpack('>Q', response_data[2:10])[0]
-                header_length = 10
-            
-            # Handle masking
-            if mask_bit:
-                if len(response_data) < header_length + 4:
-                    return None
-                mask_key = response_data[header_length:header_length + 4]
-                payload_start = header_length + 4
-            else:
-                payload_start = header_length
-            
-            # Extract payload
-            if len(response_data) < payload_start + payload_len:
-                remaining_bytes = payload_start + payload_len - len(response_data)
-                try:
-                    additional_data = self.socket.recv(remaining_bytes)
-                    response_data += additional_data
-                except socket.timeout:
-                    return None
-            
-            payload_data = response_data[payload_start:payload_start + payload_len]
-            
-            # Unmask payload if masked
-            if mask_bit:
-                unmasked_payload = bytearray()
-                for i in range(len(payload_data)):
-                    unmasked_payload.append(payload_data[i] ^ mask_key[i % 4])
-                payload_data = bytes(unmasked_payload)
-            
-            # Decode and parse JSON
-            payload_str = payload_data.decode('utf-8')
-            return json.loads(payload_str)
-            
-        except (socket.timeout, json.JSONDecodeError, UnicodeDecodeError):
-            return None
-        except Exception as e:
-            if self._is_connection_error(e):
-                self.authenticated = False
-            return None
-    
-    def send_request(self, request_type: str, request_data: dict = None, 
-                    expect_response: bool = True, max_retries: int = 3) -> bool:
-        """
-        Send request to OBS WebSocket
-        
-        Args:
-            request_type: OBS request type (e.g., "StartStream")
-            request_data: Optional request parameters
-            expect_response: If False, send command without waiting for response
-            max_retries: Number of retry attempts on failure
-        """
+            frame.extend(struct.pack(">Q", n))
+        mask = bytes(random.randint(0, 255) for _ in range(4))
+        frame.extend(mask)
+        frame.extend(payload[i] ^ mask[i % 4] for i in range(n))
+        self.socket.sendall(bytes(frame))
+
+    def _send_json(self, obj: dict) -> None:
+        self._send_frame(0x1, json.dumps(obj).encode("utf-8"))
+
+    # -- requests ------------------------------------------------------------
+
+    def send_request(self, request_type: str, request_data: Optional[dict] = None,
+                     expect_response: bool = True, max_retries: int = 3) -> bool:
         if not self.authenticated:
-            print(f"Not authenticated to OBS WebSocket")
+            log.error("Not authenticated to OBS")
             return False
-        
+
         for attempt in range(1, max_retries + 1):
             try:
-                request_id = str(int(time.time() * 1000))
-                message = {
-                    "op": 6,  # Request
-                    "d": {
-                        "requestType": request_type,
-                        "requestId": request_id
-                    }
-                }
-                
+                request_id = uuid.uuid4().hex
+                msg = {"op": self.OP_REQUEST,
+                       "d": {"requestType": request_type, "requestId": request_id}}
                 if request_data:
-                    message["d"]["requestData"] = request_data
-                
-                self._send_message(message)
-                
-                # For commands that don't need responses, return immediately
+                    msg["d"]["requestData"] = request_data
+                self._send_json(msg)
+
                 if not expect_response:
-                    print(f"OBS command sent (no response expected): {request_type}")
-                    time.sleep(0.2)  # Brief pause to let OBS process
+                    log.info("OBS command sent (fire-and-forget): %s", request_type)
+                    time.sleep(0.2)
                     return True
-                
-                # Wait for response
-                start_time = time.time()
-                timeout = 10
-                
-                while time.time() - start_time < timeout:
-                    response = self._receive_message()
-                    
-                    if not response:
-                        time.sleep(0.1)
-                        continue
-                    
-                    if response.get('op') == 7:  # RequestResponse
-                        request_status = response.get('d', {}).get('requestStatus', {})
-                        
-                        if request_status.get('result'):
-                            if attempt > 1:
-                                print(f"OBS command successful on attempt {attempt}: {request_type}")
-                            else:
-                                print(f"OBS command successful: {request_type}")
-                            return True
-                        else:
-                            error_code = request_status.get('code', 'UNKNOWN')
-                            error_comment = request_status.get('comment', 'No error message')
-                            print(f"OBS command failed: {request_type}")
-                            print(f"  Error: {error_comment} (code: {error_code})")
-                            
-                            # Don't retry on certain error codes
-                            if error_code in [600, 601, 602]:
-                                return False
-                            break
-                    elif response.get('op') == 5:  # Event - ignore
-                        continue
-                
-                # Timeout or error occurred
-                if not self.authenticated:
-                    print(f"Connection lost during {request_type}")
-                    if attempt < max_retries:
-                        print("Attempting to reconnect...")
-                        if self.connect():
-                            print("Reconnected, retrying request...")
-                        else:
-                            print("Reconnection failed")
+
+                resp = self._await_response(request_id, timeout=10)
+                if resp is None:
+                    log.warning("No matching response for %s (attempt %d/%d)",
+                                request_type, attempt, max_retries)
                 else:
-                    print(f"No response for: {request_type} (attempt {attempt}/{max_retries})")
-                
-            except Exception as e:
-                if self._is_connection_error(e):
-                    print(f"Connection error during {request_type}: {e}")
+                    status = resp.get("d", {}).get("requestStatus", {})
+                    if status.get("result"):
+                        log.info("OBS %s OK%s", request_type,
+                                 f" (attempt {attempt})" if attempt > 1 else "")
+                        return True
+                    code = status.get("code", "UNKNOWN")
+                    log.error("OBS %s failed: %s (code %s)",
+                              request_type, status.get("comment", ""), code)
+                    if code in (600, 601, 602):    # don't retry hard errors
+                        return False
+            except Exception as exc:
+                if self._is_conn_error(exc):
+                    log.warning("OBS connection error during %s: %s", request_type, exc)
                     self.authenticated = False
-                    if attempt < max_retries:
-                        print("Attempting to reconnect...")
-                        if self.connect():
-                            print("Reconnected, retrying request...")
-                        else:
-                            print("Reconnection failed")
                 else:
-                    print(f"Error during {request_type}: {e}")
-            
+                    log.error("Error during %s: %s", request_type, exc)
+
+            if not self.authenticated and attempt < max_retries:
+                log.info("Reconnecting to OBS...")
+                self.connect()
             if attempt < max_retries:
                 time.sleep(2)
-        
-        print(f"All {max_retries} attempts failed for: {request_type}")
+
+        log.error("All %d attempts failed for: %s", max_retries, request_type)
         return False
-    
-    def stop_streaming(self) -> bool:
-        """
-        Stop OBS streaming using fire-and-forget approach
-        
-        OBS often closes the connection during stop operations, so we send
-        the command without waiting for a response.
-        """
-        try:
-            request_id = str(int(time.time() * 1000))
-            message = {
-                "op": 6,
-                "d": {
-                    "requestType": "StopStream",
-                    "requestId": request_id
-                }
-            }
-            
-            # Send the message
-            self._send_message(message)
-            print("OBS command sent: StopStream")
-            
-            # Allow time for OBS to process
-            time.sleep(0.5)
-            
-            # Connection may be closed by OBS during this operation
-            return True
-            
-        except Exception as e:
-            if self._is_connection_error(e):
-                print("Connection closed during StopStream")
-                self.authenticated = False
-                return True  # Still consider this successful
-            else:
-                print(f"Error during StopStream: {e}")
-                return False
-    
+
+    def _await_response(self, request_id: str, timeout: float) -> Optional[dict]:
+        """Wait for the RequestResponse matching request_id (ignore events)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            resp = self._receive_json(timeout=max(0.1, deadline - time.time()))
+            if not resp:
+                if not self.authenticated:
+                    return None
+                continue
+            if resp.get("op") == self.OP_REQUEST_RESPONSE:
+                if resp.get("d", {}).get("requestId") == request_id:
+                    return resp
+                continue                          # stale response, keep waiting
+            # events (op 5) and anything else: ignore
+        return None
+
+    # -- high-level ops ------------------------------------------------------
+
     def start_streaming(self) -> bool:
-        """Start OBS streaming"""
         return self.send_request("StartStream", expect_response=True)
-    
-    def set_stream_settings(self, stream_key: str, 
-                           server_url: str = "rtmp://a.rtmp.youtube.com/live2") -> bool:
-        """Update OBS stream settings"""
-        stream_settings = {
+
+    def stop_streaming(self) -> bool:
+        """Fire-and-forget stop; OBS frequently drops the socket mid-stop."""
+        try:
+            self._send_json({"op": self.OP_REQUEST,
+                             "d": {"requestType": "StopStream",
+                                   "requestId": uuid.uuid4().hex}})
+            log.info("OBS command sent: StopStream")
+            time.sleep(0.5)
+            return True
+        except Exception as exc:
+            if self._is_conn_error(exc):
+                log.info("OBS closed connection during StopStream (expected)")
+                self.authenticated = False
+                return True
+            log.error("Error during StopStream: %s", exc)
+            return False
+
+    def set_stream_settings(self, stream_key: str, server_url: str = RTMP_SERVER_URL) -> bool:
+        return self.send_request("SetStreamServiceSettings", {
             "streamServiceType": "rtmp_custom",
-            "streamServiceSettings": {
-                "server": server_url,
-                "key": stream_key
-            }
-        }
-        return self.send_request("SetStreamServiceSettings", stream_settings)
-    
-    def get_stream_status(self) -> bool:
-        """
-        Get OBS streaming status
-        
-        Returns True if currently streaming, False otherwise.
-        """
+            "streamServiceSettings": {"server": server_url, "key": stream_key},
+        })
+
+    def is_streaming(self) -> bool:
         if not self.authenticated:
             return False
-        
         try:
-            request_id = str(int(time.time() * 1000))
-            message = {
-                "op": 6,
-                "d": {
-                    "requestType": "GetStreamStatus",
-                    "requestId": request_id
-                }
-            }
-            
-            self._send_message(message)
-            
-            # Wait for response
-            for _ in range(10):  # Try for ~5 seconds
-                response = self._receive_message()
-                
-                if not response:
-                    time.sleep(0.5)
-                    continue
-                
-                if response.get('op') == 7:  # RequestResponse
-                    response_data = response.get('d', {}).get('responseData', {})
-                    return response_data.get('outputActive', False)
-                elif response.get('op') == 5:  # Event - ignore
-                    continue
-            
+            request_id = uuid.uuid4().hex
+            self._send_json({"op": self.OP_REQUEST,
+                             "d": {"requestType": "GetStreamStatus",
+                                   "requestId": request_id}})
+            resp = self._await_response(request_id, timeout=5)
+            if resp:
+                return bool(resp.get("d", {}).get("responseData", {}).get("outputActive", False))
             return False
-            
-        except Exception as e:
-            if self._is_connection_error(e):
+        except Exception as exc:
+            if self._is_conn_error(exc):
                 self.authenticated = False
             return False
-    
-    def close(self):
-        """Close connection"""
+
+    def close(self) -> None:
         if self.socket:
             try:
                 self.socket.close()
-            except:
+            except Exception:
                 pass
             finally:
                 self.socket = None
                 self.authenticated = False
+
 
 # ============================================================================
 # STREAM SCHEDULER
 # ============================================================================
 
 class StreamScheduler:
-    """
-    Main scheduler that coordinates OBS and YouTube operations
-    
-    Handles scheduled stream start/stop events, manages broadcast lifecycle,
-    and maintains persistent connections with automatic recovery.
-    """
-    
+    """Coordinates OBS + YouTube around the daily STOP/START schedule."""
+
     def __init__(self):
-        # Load credentials
         self.passwords = PasswordManager(PASSWORDS_FILE)
-        
-        # Validate credentials
-        refresh_token = self.passwords.get('YOUTUBE_REFRESH_TOKEN')
+
+        refresh_token = self.passwords.get("YOUTUBE_REFRESH_TOKEN")
         if not refresh_token:
             raise ValueError("YOUTUBE_REFRESH_TOKEN not found in passwords.txt")
-        
-        obs_port = self.passwords.get('OBS_WEBSOCKET_PORT')
+        obs_port = self.passwords.get("OBS_WEBSOCKET_PORT")
         if not obs_port:
             raise ValueError("OBS_WEBSOCKET_PORT not found in passwords.txt")
-        
-        # Initialize APIs
+
         self.category_id = YOUTUBE_CATEGORY_ID
         self.youtube = YouTubeAPI(CLIENT_SECRETS_FILE, refresh_token)
         self.obs = OBSWebSocket(
-            password=self.passwords.get('OBS_WEBSOCKET_PASSWORD'),
-            port=int(obs_port)
+            password=self.passwords.get("OBS_WEBSOCKET_PASSWORD") or "",
+            port=int(obs_port),
         )
-        
-        # Convert schedule to events
-        self.events = self._create_events_from_schedule()
-        
-        # State
-        self.current_broadcast_id = None
-        self.current_stream_id = None
-        self.next_broadcast_id = None
-        self.next_stream_id = None
-        self.next_stream_key = None
-    
-    def _create_events_from_schedule(self) -> List[ScheduledEvent]:
-        """Convert schedule sets into list of events"""
-        events = []
-        
-        for stop_time_str, start_time_str in SCHEDULE_SETS:
-            stop_hour, stop_minute = parse_time_string(stop_time_str)
-            start_hour, start_minute = parse_time_string(start_time_str)
-            
-            stop_time = dt_time(stop_hour, stop_minute, 0)
-            start_time = dt_time(start_hour, start_minute, 0)
-            
-            # STOP event happens a few seconds before START
-            actual_stop_time = dt_time(stop_hour, stop_minute, 60 - START_EARLY_SECONDS)
-            
-            events.append(ScheduledEvent("STOP", actual_stop_time, start_time))
+
+        self.events = self._build_events()
+
+        self.current_broadcast_id: Optional[str] = None
+        self.next_broadcast_id: Optional[str] = None
+        self._last_fired_key: Optional[str] = None   # dedupe guard
+
+    # -- schedule ------------------------------------------------------------
+
+    def _build_events(self) -> List[ScheduledEvent]:
+        events: List[ScheduledEvent] = []
+        for stop_str, start_str in SCHEDULE_SETS:
+            sh, sm = parse_time_string(stop_str)
+            bh, bm = parse_time_string(start_str)
+            start_time = dt_time(bh, bm, 0)
+            # STOP fires near the end of the stop minute (safe rollover).
+            actual_stop = offset_time(dt_time(sh, sm, 0), 60 - START_EARLY_SECONDS)
+            events.append(ScheduledEvent("STOP", actual_stop, start_time))
             events.append(ScheduledEvent("START", start_time, start_time))
-        
         return events
-    
-    def get_next_event(self, from_datetime: datetime) -> Tuple[Optional[ScheduledEvent], Optional[datetime]]:
-        """Get the next event after specified datetime"""
-        next_events = []
-        
-        for event in self.events:
-            next_occurrence = event.get_next_occurrence(from_datetime)
-            next_events.append((event, next_occurrence))
-        
-        if not next_events:
+
+    def next_event(self, now: datetime) -> Tuple[Optional[ScheduledEvent], Optional[datetime]]:
+        if not self.events:
             return None, None
-        
-        next_events.sort(key=lambda x: x[1])
-        return next_events[0]
-    
-    def ensure_obs_connection(self) -> bool:
-        """Ensure OBS connection is active, reconnect if needed"""
-        if not self.obs.authenticated:
-            print("OBS not connected, attempting to connect...")
-            max_attempts = 3
-            for attempt in range(1, max_attempts + 1):
-                if self.obs.connect():
-                    print("Successfully connected to OBS")
-                    return True
-                else:
-                    if attempt < max_attempts:
-                        print(f"Connection attempt {attempt} failed, retrying in 3 seconds...")
-                        time.sleep(3)
-            
-            print("Failed to connect to OBS after all attempts")
-            return False
-        return True
-    
-    def initialize(self) -> bool:
-        """Initialize connections and find current stream"""
-        print("Initializing stream scheduler...")
-        
-        # Connect to OBS
-        if not self.obs.connect():
-            print("Failed to connect to OBS WebSocket")
-            return False
-        
-        # Find current stream
-        test_stream = self.youtube.find_test_stream()
-        if test_stream:
-            self.current_broadcast_id = test_stream['id']
-            print(f"Managing broadcast: {self.current_broadcast_id}")
-        else:
-            print("No existing stream to manage...")
-        
-        return True
-    
-    def wait_for_obs_stop(self):
-        """
-        Wait for OBS to fully stop streaming
-        
-        Polls stream status with automatic reconnection since OBS may have
-        closed the connection during the stop operation.
-        """
-        max_wait_time = 30
-        wait_interval = 2
-        
-        print("Verifying OBS has stopped...")
-        
-        for i in range(max_wait_time // wait_interval):
-            # Ensure we're connected before checking
-            if not self.ensure_obs_connection():
-                print("Cannot verify OBS status - assuming stopped")
-                return
-            
+        soonest = min(((e, e.next_occurrence(now)) for e in self.events), key=lambda x: x[1])
+        return soonest
+
+    # -- connections ---------------------------------------------------------
+
+    def ensure_obs(self) -> bool:
+        if self.obs.authenticated:
+            return True
+        log.info("Connecting to OBS...")
+        for attempt in range(1, 4):
+            if self.obs.connect():
+                return True
+            if attempt < 3:
+                log.warning("OBS connect attempt %d failed; retrying in 3s", attempt)
+                time.sleep(3)
+        log.error("Failed to connect to OBS")
+        return False
+
+    def wait_for_obs(self) -> None:
+        """At start, wait for OBS to open rather than give up, so the script
+        can be launched before OBS. Checks its WebSocket port every 5 s, saying
+        so once a minute."""
+        waited = 0
+        while True:
             try:
-                if self.obs.get_stream_status():
-                    print(f"OBS still streaming, waiting... ({i+1})")
-                    time.sleep(wait_interval)
-                else:
-                    print("OBS has stopped streaming")
-                    return
-            except Exception as e:
-                print(f"Error checking OBS status: {e}")
-                # Can't check, assume stopped
+                socket.create_connection((self.obs.host, self.obs.port), timeout=2).close()
                 return
-        
-        print("Wait timeout - proceeding anyway")
-    
-    def stop_current_stream(self):
-        """
-        Stop current stream and prepare for next
-        
-        Process:
-        1. Send stop command to OBS (fire-and-forget)
-        2. End YouTube broadcast
-        3. Verify OBS has stopped (with reconnection if needed)
-        """
-        print("Stopping current stream...")
-        
-        # Step 1: Send stop command to OBS
+            except OSError:
+                if waited % 60 == 0:
+                    log.info("Waiting for OBS to open (WebSocket %s:%s)...", self.obs.host, self.obs.port)
+                time.sleep(5)
+                waited += 5
+
+    def initialize(self) -> bool:
+        log.info("Initializing scheduler...")
+        self.wait_for_obs()
+        if not self.ensure_obs():
+            return False
+        # Pre-provision the persistent stream so the first cycle is fast.
+        self.youtube.ensure_stream()
+        adopted = self.youtube.find_managed_broadcast()
+        if adopted:
+            self.current_broadcast_id = adopted["id"]
+            log.info("Managing broadcast %s", self.current_broadcast_id)
+            snippet = adopted.get("snippet", {})
+            if adopted.get("status", {}).get("lifeCycleStatus") == "live" and snippet.get("actualStartTime"):
+                try:
+                    live_at = datetime.fromisoformat(snippet["actualStartTime"].replace("Z", "+00:00")).timestamp()
+                    note_stream(adopted["id"], snippet.get("title", ""), live_at)
+                except ValueError:
+                    pass
+        else:
+            log.info("No existing broadcast to manage")
+        return True
+
+    # -- stop side -----------------------------------------------------------
+
+    def wait_for_obs_stop(self, max_wait: int = 30, interval: int = 2) -> None:
+        log.info("Verifying OBS has stopped...")
+        deadline = time.time() + max_wait
+        while time.time() < deadline:
+            if not self.ensure_obs():
+                log.warning("Can't verify OBS; assuming stopped")
+                return
+            try:
+                if self.obs.is_streaming():
+                    log.info("OBS still streaming; waiting...")
+                    time.sleep(interval)
+                else:
+                    log.info("OBS has stopped streaming")
+                    return
+            except Exception as exc:
+                log.warning("Error checking OBS status (%s); assuming stopped", exc)
+                return
+        log.warning("OBS-stop wait timed out; proceeding")
+
+    def stop_current_stream(self) -> None:
+        log.info("== STOP: tearing down current stream ==")
         self.obs.stop_streaming()
-        
-        # Step 2: End YouTube broadcast
         if self.current_broadcast_id:
-            success = self.youtube.end_broadcast(self.current_broadcast_id)
-            if success:
+            if self.youtube.end_broadcast(self.current_broadcast_id):
                 self.current_broadcast_id = None
             else:
-                print("Failed to end YouTube broadcast")
-        
-        print("Stream stop sequence completed")
-        
-        # Step 3: Verify OBS has stopped
+                log.warning("Failed to end YouTube broadcast %s", self.current_broadcast_id)
         self.wait_for_obs_stop()
-        print("Ready for next stream")
-    
+
+    # -- start side ----------------------------------------------------------
+
     def start_obs_with_key(self, stream_key: str) -> bool:
-        """Configure OBS with stream key and start streaming"""
-        print(f"Configuring OBS with stream key...")
-        
-        # Ensure connection
-        if not self.ensure_obs_connection():
-            print("Failed to ensure OBS connection")
+        if not self.ensure_obs():
             return False
-        
         if not self.obs.set_stream_settings(stream_key):
-            print("Failed to configure OBS with stream key")
+            log.error("Failed to set OBS stream key")
             return False
-        
-        print("Starting OBS streaming...")
         if not self.obs.start_streaming():
-            print("Failed to start OBS streaming")
+            log.error("Failed to start OBS streaming")
             return False
-        
-        print("OBS streaming started successfully!")
+        log.info("OBS streaming started")
         return True
-    
-    def create_next_stream(self, target_start_time: dt_time) -> bool:
-        """Create the next scheduled stream"""
+
+    def create_next_stream(self, target_start: dt_time) -> bool:
         now = datetime.now(timezone.utc)
-        
-        # Calculate next occurrence
-        next_start = datetime.combine(now.date(), target_start_time, timezone.utc)
+        next_start = datetime.combine(now.date(), target_start, timezone.utc)
         if next_start <= now:
             next_start += timedelta(days=1)
-        
-        # Generate title
-        date_str = next_start.strftime('%y%m%d')
+
+        date_str = next_start.strftime("%y%m%d")
         if next_start.hour == 0 and next_start.minute == 0:
-            title = f"{LIVESTREAM_NAME} {date_str}A"
+            title = f"{BROADCAST_NAME}{TITLE_SEPARATOR}{date_str}A"
         elif next_start.hour == 12 and next_start.minute == 0:
-            title = f"{LIVESTREAM_NAME} {date_str}B"
+            title = f"{BROADCAST_NAME}{TITLE_SEPARATOR}{date_str}B"
         else:
-            time_str = f"{next_start.hour:02d}:{next_start.minute:02d}"
-            title = f"{LIVESTREAM_NAME} {date_str} {time_str}"
-        
-        print(f"Creating next stream: {title}")
+            title = f"{BROADCAST_NAME}{TITLE_SEPARATOR}{date_str} {next_start.hour:02d}:{next_start.minute:02d}"
+
+        log.info("Creating next broadcast: %s", title)
+        self.next_broadcast_title = title
         self.next_broadcast_id = self.youtube.create_broadcast(title, next_start, self.category_id)
-        
-        if self.next_broadcast_id:
-            # Store stream ID and key
-            self.next_stream_id = getattr(self.youtube, 'current_stream_id', None)
-            self.next_stream_key = getattr(self.youtube, 'current_stream_key', None)
-            
-            # Configure and start OBS with new key
-            if self.next_stream_key:
-                if not self.start_obs_with_key(self.next_stream_key):
-                    print("Failed to start OBS with new stream key")
-                    return False
-            
-            print(f"Next stream scheduled for: {next_start.strftime('%Y-%m-%d %H:%M:%S UTC')}")
-            return True
-        else:
-            print("Failed to create next stream")
-            return False
-    
-    def start_next_stream(self) -> bool:
-        """Start the next YouTube broadcast with retry logic"""
         if not self.next_broadcast_id:
-            print("No next broadcast to start")
+            log.error("Failed to create next broadcast")
             return False
-        
-        # OBS is already streaming with the correct key
-        # Wait for YouTube to detect the stream as active
-        if self.next_stream_id and self.youtube.wait_for_stream_active(self.next_stream_id):
-            # Transition to testing if needed
-            if self.youtube.get_broadcast_status(self.next_broadcast_id) == 'ready':
-                print("Transitioning to 'testing' status...")
-                if self.youtube.transition_broadcast(self.next_broadcast_id, 'testing'):
-                    print("Successfully transitioned to testing")
-                    time.sleep(10)
-                else:
-                    print("Failed to transition to testing")
-                    return False
-            
-            # Retry logic for testing to live transition
-            max_attempts = 30
-            for attempt in range(1, max_attempts + 1):
-                print(f"Attempting to go live (attempt {attempt}/{max_attempts})")
-                success = self.youtube.start_broadcast(self.next_broadcast_id)
-                
-                if success:
-                    self.current_broadcast_id = self.next_broadcast_id
-                    self.current_stream_id = self.next_stream_id
-                    self.next_broadcast_id = None
-                    self.next_stream_id = None
-                    print("Stream is now live!")
-                    return True
-                else:
-                    print(f"Transition attempt {attempt} failed")
-                    if attempt < max_attempts:
-                        print("Waiting 10 seconds before retry...")
-                        time.sleep(10)
-            
-            # All attempts failed
-            print("CRITICAL ERROR - unable to transition to live")
-            exit(1)
-        
-        print("Failed to start broadcast - stream not active")
+
+        if self.youtube.stream_key and not self.start_obs_with_key(self.youtube.stream_key):
+            log.error("Failed to start OBS with stream key")
+            return False
+
+        log.info("Next broadcast ready for %s", next_start.strftime("%Y-%m-%d %H:%M:%S UTC"))
+        return True
+
+    def start_next_stream(self, target_time: Optional[datetime] = None) -> bool:
+        if not self.next_broadcast_id:
+            log.warning("No next broadcast to start")
+            return False
+
+        stream_id = self.youtube.stream_id
+        if not (stream_id and self.youtube.wait_for_stream_active(stream_id)):
+            log.error("Cannot go live: stream not active")
+            return False
+
+        status = self.youtube.get_broadcast_status(self.next_broadcast_id)
+        # With the monitor stream enabled we must pass through 'testing' first.
+        if status == "ready" and not DISABLE_MONITOR_STREAM:
+            log.info("Transitioning to testing...")
+            if not self.youtube.transition(self.next_broadcast_id, "testing"):
+                log.error("Failed to transition to testing")
+                return False
+            time.sleep(10)
+
+        # Hold until the exact target so the go-live lands on-time, not early.
+        if target_time is not None:
+            go_live_at = target_time - timedelta(seconds=GO_LIVE_LEAD_SECONDS)
+            wait = (go_live_at - datetime.now(timezone.utc)).total_seconds()
+            if wait > 0:
+                log.info("Stream ready; holding %.1fs to go live at %s",
+                         wait, target_time.strftime("%H:%M:%S UTC"))
+                time.sleep(wait)
+            else:
+                log.info("Past go-live lead by %.1fs; going live immediately", -wait)
+
+        for attempt in range(1, 31):
+            log.info("Going live (attempt %d/30)", attempt)
+            if self.youtube.transition(self.next_broadcast_id, "live"):
+                note_stream(self.next_broadcast_id, getattr(self, "next_broadcast_title", ""), time.time())
+                self.current_broadcast_id = self.next_broadcast_id
+                self.next_broadcast_id = None
+                log.info("*** STREAM IS LIVE ***")
+                return True
+            if attempt < 30:
+                time.sleep(10)
+
+        # v1 called exit(1) here; instead we log and let the loop survive.
+        log.critical("Unable to transition to live after 30 attempts; abandoning this cycle")
         return False
-    
-    def run_schedule(self):
-        """Main scheduling loop with event-based timing"""
-        print(f"Stream scheduler running with {len(SCHEDULE_SETS)} daily schedule sets:")
-        for i, (stop_time_str, start_time_str) in enumerate(SCHEDULE_SETS):
-            print(f"  SET {i+1}: {stop_time_str} -> {start_time_str} UTC")
-        print(f"Schedule tolerance: {SCHEDULE_TOLERANCE_SECONDS} seconds")
-        print(f"Early start window: {START_EARLY_SECONDS} seconds")
-        print()
-        
+
+    # -- main loop -----------------------------------------------------------
+
+    def _fire_key(self, event: ScheduledEvent, when: datetime) -> str:
+        return f"{event.event_type}@{when.strftime('%Y-%m-%dT%H:%M')}"
+
+    # Longest single idle sleep. Bounds clock-drift exposure and gives a
+    # heartbeat log line ~twice an hour, while keeping wake-ups minimal.
+    MAX_IDLE_SLEEP = 30 * 60
+
+    def run(self) -> None:
+        log.info("Scheduler running with %d daily sets:", len(SCHEDULE_SETS))
+        for i, (stop_s, start_s) in enumerate(SCHEDULE_SETS, 1):
+            log.info("  SET %d: %s -> %s UTC", i, stop_s, start_s)
+        log.info("Tolerance=%ss, early=%ss, go-live lead=%ss, reuse_stream=%s, monitor_disabled=%s",
+                 SCHEDULE_TOLERANCE_SECONDS, START_EARLY_SECONDS, GO_LIVE_LEAD_SECONDS,
+                 REUSE_STREAM, DISABLE_MONITOR_STREAM)
+
+        # One sleep per loop, sized to land right at the firing window -- no
+        # per-second polling. Close the terminal window to stop the script;
+        # the live stream is unaffected (OBS runs independently).
         while True:
             try:
                 now = datetime.now(timezone.utc)
-                
-                # Get next event
-                next_event, event_time = self.get_next_event(now)
-                
-                if next_event and event_time:
-                    time_until_event = (event_time - now).total_seconds()
-                    
-                    # Low-activity mode for long waits
-                    if time_until_event > 3 * 60 * 60:  # More than 3 hours
-                        print(f"\rNext event in {time_until_event/3600:.1f} hours - entering low-activity mode    ", end='', flush=True)
-                        time.sleep(30 * 60)  # 30 minutes
-                        continue
-                    
-                    # Execute if it's time
-                    if time_until_event <= SCHEDULE_TOLERANCE_SECONDS:
-                        if next_event.event_type == "STOP":
-                            print(f"\nExecuting STOP event")
-                            self.stop_current_stream()
-                            self.create_next_stream(next_event.original_start_time)
-                            time.sleep(15)  # Prevent duplicate execution
-                        elif next_event.event_type == "START":
-                            print()
-                            print(f"\nExecuting START event")
-                            if self.next_broadcast_id:
-                                self.start_next_stream()
-                            time.sleep(15)  # Prevent duplicate execution
-                    
-                    # Adaptive sleep timing
-                    elif time_until_event <= 30:
-                        time.sleep(0)  # High precision
-                    elif time_until_event <= 300:  # 5 minutes
-                        time.sleep(10)  # Medium precision
-                    else:
-                        time.sleep(30)  # Low precision
-                else:
-                    print("No scheduled events found")
+                event, when = self.next_event(now)
+                if not event:
+                    log.warning("No scheduled events")
                     time.sleep(60)
-                    
-            except Exception as e:
-                print(f"Exception in main loop: {e}")
-                print("Continuing...")
+                    continue
+
+                seconds = (when - now).total_seconds()
+
+                if seconds > SCHEDULE_TOLERANCE_SECONDS:
+                    nap = min(seconds - SCHEDULE_TOLERANCE_SECONDS, self.MAX_IDLE_SLEEP)
+                    if nap >= 60:
+                        log.info("Next event %s in %s - sleeping %.0fs",
+                                 event.event_type,
+                                 when.strftime("%H:%M:%S UTC"), nap)
+                    time.sleep(nap)
+                    continue
+
+                # Within the firing window.
+                key = self._fire_key(event, when)
+                if key == self._last_fired_key:
+                    time.sleep(SCHEDULE_TOLERANCE_SECONDS)   # let the minute pass
+                    continue
+                self._last_fired_key = key
+
+                if event.event_type == "STOP":
+                    self.stop_current_stream()
+                    self.create_next_stream(event.original_start_time)
+                elif self.next_broadcast_id:
+                    self.start_next_stream(target_time=when)
+                else:
+                    log.warning("START fired but no broadcast was prepared")
+            except Exception as exc:
+                log.exception("Unexpected error in main loop: %s", exc)
                 time.sleep(5)
 
+
 # ============================================================================
-# MAIN ENTRY POINT
+# MAIN
 # ============================================================================
 
-def main():
-    print("=" * 70)
-    print("24/7 Automated Livestream Relay System")
-    print("Python3 + OBS WebSocket 5.1 + YouTube API v3")
-    print("=" * 70)
-    print()
-    
-    scheduler = None
+def main() -> None:
+    _setup_logging()
+    log.info("=" * 60)
+    log.info("24/7 Automated Livestream Relay (v2)")
+    log.info("Python3 + OBS WebSocket 5.x + YouTube API v3")
+    log.info("=" * 60)
+
+    scheduler: Optional[StreamScheduler] = None
+
+    # No custom signal handling: closing the terminal window (SIGHUP) terminates
+    # the process, and Ctrl-C raises KeyboardInterrupt below. Neither stops the
+    # live stream -- OBS keeps streaming and the broadcast stays live.
     try:
         scheduler = StreamScheduler()
-        
         if not scheduler.initialize():
-            print("Failed to initialize scheduler")
+            log.error("Initialization failed")
             return
-        
-        scheduler.run_schedule()
-        
+        scheduler.run()
     except KeyboardInterrupt:
-        print("\nShutting down...")
-    except Exception as e:
-        print(f"Fatal error: {e}")
+        log.info("Interrupted; exiting (stream left running)")
+    except Exception as exc:
+        log.exception("Fatal error: %s", exc)
         raise
     finally:
-        # Cleanup
         if scheduler and scheduler.obs:
-            try:
-                scheduler.obs.close()
-            except:
-                pass
+            scheduler.obs.close()
+
 
 if __name__ == "__main__":
     main()

@@ -165,3 +165,5 @@ script_files/*
 !passwords/readme.md
 !thumbnails/readme.md
 !script_files/readme.md
+# ARSYS runtime files
+logs/

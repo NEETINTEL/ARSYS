@@ -4,19 +4,75 @@ YouTube allows a channel to stream 24 hours a day but will not necessarily archi
 
 The Automated Relay SYStem (ARSYS) represents a solution to that end. Created primarily using Anthropic's Claude AI, it's a relatively lightweight script that ends and starts a new YouTube livestream every 12 hours and has been successfully tested and implemented on the [NEET INTEL YouTube channel](https://www.youtube.com/@neetintel/streams) _(beginning with the 250901A stream)_.
 
-### Requirements
-* YouTube channel with YouTube Data API v3 enabled
-* OBS (ver 27.2.4 or higher) with [obs-websocket](https://github.com/obsproject/obs-websocket) extension installed
-  * _(websocket is now included by default starting with OBS 28.0.0)_
+## What it does
 
-### Configuration
-* __Mandatory:__ a `/passwords/` folder with;
-  * `client_secrets.json` downloaded via Google Cloud Console
-  * `passwords.txt` updated by the user to include details of YouTube refresh token, OBS-websocket port number, and OBS-websocket password
-* __Optional:__ a `/script_files/` folder with;
-  * `stopstarter_description.txt`
-* __Optional:__ a `/thumbnails/` folder with;
-  * One or more `.jpg` image files
+Twice a day, at times you set, ARSYS:
 
+1. tells OBS to stop streaming and ends the current YouTube broadcast,
+2. creates the next broadcast with your title, description and a thumbnail,
+3. starts OBS again on the same stream key, and
+4. takes the new broadcast live at the scheduled time.
 
-__NOTE:__ I do not really 'get' GitHub and so I may be doing some of this 'the wrong way'. I hope the script can still be of value despite that. Feedback and suggestions are welcome.
+Each broadcast stays under 12 hours, so YouTube archives all of them.
+
+## Requirements
+
+* Python 3.8 or newer with the `requests` package (`pip install requests`)
+* A YouTube channel with live streaming enabled, and a Google Cloud project with the YouTube Data API v3 enabled
+* OBS 28 or newer, which includes obs-websocket 5. For OBS 27.2.4 and up, install the [obs-websocket](https://github.com/obsproject/obs-websocket) plugin
+
+## Setup
+
+1. Put `stopstarter.py` in a folder of its own.
+2. Create a `passwords/` folder next to it with two files (see [passwords/readme.md](passwords/readme.md)):
+   * `client_secrets.json`, the OAuth client downloaded from the Google Cloud Console
+   * `passwords.txt`, with your YouTube refresh token and the OBS WebSocket port and password
+3. Optional: a `script_files/stopstarter_description.txt` with the description every broadcast gets.
+4. Optional: a `thumbnails/` folder of `.jpg` or `.png` images. One is picked at random for each broadcast.
+5. Set the options at the top of `stopstarter.py` (see below).
+6. Start OBS, then run `python3 stopstarter.py`. It can also be started first and will wait for OBS.
+
+Everything in `passwords/`, `thumbnails/`, `script_files/` and `logs/` is ignored by git, so your keys stay out of any fork you push.
+
+## Configuration
+
+All of it is at the top of `stopstarter.py`.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `BROADCAST_NAME` | `"LIVESTREAM"` | Start of every broadcast title. The date and an `A` (00:00 UTC) or `B` (12:00 UTC) follow it, such as `LIVESTREAM 261203A` |
+| `PREVIOUS_BROADCAST_NAMES` | `[]` | Older names, so a broadcast still running under one is picked up at start |
+| `STREAM_NAME` | `"LIVESTREAM"` | Title of the one YouTube stream (and stream key) that is reused for every broadcast |
+| `BROADCAST_PRIVACY` | `"public"` | `"public"`, `"unlisted"` or `"private"` |
+| `SCHEDULE_SETS` | 11:56 to 12:00 and 23:56 to 00:00 | Pairs of stop time and start time, in UTC |
+| `GO_LIVE_LEAD_SECONDS` | `2` | How early the go-live call is sent, so the broadcast lands on the scheduled second |
+| `YOUTUBE_CATEGORY_ID` | `"28"` | 28 is Science & Technology, 25 is News & Politics |
+| `REUSE_STREAM` | `True` | Reuse one stream and key. Off, a new stream is made each cycle |
+| `DISABLE_MONITOR_STREAM` | `True` | Go from ready straight to live, with no testing stage |
+
+Logs go to the console and to `logs/stopstarter.log`. Each broadcast that goes live is also noted in `logs/streams.jsonl`.
+
+## What changed in version 2
+
+Version 2 is a rewrite of the same single file. The folder layout and `passwords.txt` are unchanged, so it can replace the old script in place. The full list is in [CHANGELOG.md](CHANGELOG.md). In short:
+
+* Every YouTube request has a timeout and retries, so a hung connection can no longer stall the schedule.
+* A failed go-live is logged and the script keeps running. Version 1 exited.
+* One persistent stream and key are reused. Version 1 created a new stream every cycle.
+* The OBS WebSocket client was rewritten: replies are matched to their requests, and messages that arrive split or joined are read correctly.
+* Timestamped logging to a rotating file.
+
+## Known limits
+
+* If a handover fails, the next attempt is the next scheduled one, up to 12 hours later. Retrying sooner is the main thing still to add.
+* If YouTube creates a broadcast but binding the stream to it fails, that broadcast is left on the channel as "upcoming" and has to be deleted by hand.
+
+## Credits
+
+Written mostly with Anthropic's Claude. Thanks to [PaulusParssinen](https://github.com/PaulusParssinen) for the `.gitignore` that keeps secrets out of the repository, and to [EmbryoSpace](https://github.com/EmbryoSpace) for finding the OBS WebSocket faults fixed in version 2 ([#3](https://github.com/NEETINTEL/ARSYS/pull/3)).
+
+Feedback, issues and pull requests are welcome.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
