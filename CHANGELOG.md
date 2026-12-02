@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Scheduler
+
+* A failed handover is retried before the next scheduled one: after 1 minute, then 2, 4, 8 and so on, up to 30 minutes apart (`RETRY_DELAY_MIN_SECONDS`, `RETRY_DELAY_MAX_SECONDS`). Version 2.0.0 waited for the next scheduled handover, up to 12 hours later.
+* A retry reuses the broadcast already created for the slot, so a failed bind no longer leaves one more broadcast on the channel for each attempt. Binding the stream is now a step of its own (`bind_persistent_stream`).
+* If the reply to creating a broadcast is lost, the next try looks for an upcoming broadcast with the slot's title before creating another (`find_upcoming_broadcast`). An error while setting the description or thumbnail no longer loses a broadcast that was already created.
+* A setup that finishes after the START time, for example after a slow stop, is taken live straight away. Before, START was missed and nothing went live until the next handover.
+* A broadcast that failed to end at STOP is ended at the next retry or just before the next one goes live. Before, it was forgotten once the next one went live and could run past 12 hours.
+* A retry that runs after the slot's start time keeps the slot's title and goes live straight away, with up to `RETRY_GO_LIVE_ATTEMPTS` go-live calls. If OBS has stopped, it is started again first.
+* If the START event comes while the setup is still failing, the setup is tried at once instead of waiting for the next retry.
+* If OBS is still streaming when the stream key is set, it is stopped first, because OBS refuses new stream settings while streaming.
+* No retry starts within 15 minutes of the next scheduled stop (`RETRY_QUIET_SECONDS`), so a slow retry cannot run into the next handover.
+
 ## 2.0.0 (2026-12-02)
 
 A rewrite of `stopstarter.py`. The folder layout and `passwords.txt` format are unchanged.

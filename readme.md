@@ -15,6 +15,8 @@ Twice a day, at times you set, ARSYS:
 
 Each broadcast stays under 12 hours, so YouTube archives all of them.
 
+If creating or binding the broadcast, starting OBS or going live fails, it is tried again after 1 minute, then 2, 4, 8 and so on, up to 30 minutes apart, until it works or the next handover is close. A retry reuses the broadcast already created for that slot rather than creating another. If the old broadcast fails to end, ending it is tried again at each retry and just before the new one goes live.
+
 ## Requirements
 
 * Python 3.8 or newer with the `requests` package (`pip install requests`)
@@ -49,6 +51,9 @@ All of it is at the top of `stopstarter.py`.
 | `YOUTUBE_CATEGORY_ID` | `"28"` | 28 is Science & Technology, 25 is News & Politics |
 | `REUSE_STREAM` | `True` | Reuse one stream and key. Off, a new stream is made each cycle |
 | `DISABLE_MONITOR_STREAM` | `True` | Go from ready straight to live, with no testing stage |
+| `RETRY_DELAY_MIN_SECONDS` | `60` | Wait before the first retry of a failed handover. It doubles after each failed retry |
+| `RETRY_DELAY_MAX_SECONDS` | `1800` | Longest wait between retries |
+| `RETRY_GO_LIVE_ATTEMPTS` | `5` | Go-live calls in each retry. The scheduled go-live makes 30 |
 
 Logs go to the console and to `logs/stopstarter.log`. Each broadcast that goes live is also noted in `logs/streams.jsonl`.
 
@@ -64,8 +69,8 @@ Version 2 is a rewrite of the same single file. The folder layout and `passwords
 
 ## Known limits
 
-* If a handover fails, the next attempt is the next scheduled one, up to 12 hours later. Retrying sooner is the main thing still to add.
-* If YouTube creates a broadcast but binding the stream to it fails, that broadcast is left on the channel as "upcoming" and has to be deleted by hand.
+* No retry starts in the last 15 minutes before the next scheduled stop. A handover still failing by then is given up, and the next one starts fresh.
+* A broadcast created for a handover that never went live is left on the channel as "upcoming" and has to be deleted by hand.
 
 ## Credits
 

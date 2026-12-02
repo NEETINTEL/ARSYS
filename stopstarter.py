@@ -94,6 +94,18 @@ YOUTUBE_CATEGORY_ID = "28"
 REUSE_STREAM = True            # reuse one persistent liveStream instead of creating new ones
 DISABLE_MONITOR_STREAM = True  # go ready->live directly (no testing stage)
 
+# Retries ---------------------------------------------------------------------
+# A failed handover (creating or binding the broadcast, starting OBS, or going
+# live) is tried again before the next scheduled one: after 1 minute, then 2,
+# 4, 8 and so on, never more than RETRY_DELAY_MAX_SECONDS apart.
+RETRY_DELAY_MIN_SECONDS = 60
+RETRY_DELAY_MAX_SECONDS = 30 * 60
+# Go-live attempts in each retry. The scheduled go-live makes 30.
+RETRY_GO_LIVE_ATTEMPTS = 5
+# No retry starts this close to the next scheduled stop, so a slow retry
+# cannot run into the next handover.
+RETRY_QUIET_SECONDS = 15 * 60
+
 # Networking -----------------------------------------------------------------
 # (connect timeout, read timeout) seconds for every YouTube HTTP request.
 HTTP_TIMEOUT = (10, 30)
@@ -408,7 +420,11 @@ class YouTubeAPI:
 
     def create_broadcast(self, title: str, start_time: datetime,
                          category_id: str = YOUTUBE_CATEGORY_ID) -> Optional[str]:
-        """Create a broadcast, set metadata/thumbnail, and bind the persistent stream."""
+        """Create a broadcast and set its description and thumbnail.
+
+        Binding the stream is a separate step (bind_persistent_stream), so a
+        broadcast whose bind fails is kept and bound on a retry, not created again.
+        """
         content_details = {
             "enableAutoStart": False,
             "enableAutoStop": False,
@@ -439,15 +455,34 @@ class YouTubeAPI:
         broadcast_id = resp["id"]
         log.info("Created broadcast '%s' id=%s", title, broadcast_id)
 
-        self._update_metadata(broadcast_id, title, start_time.isoformat(), self._load_description())
-        self._upload_random_thumbnail(broadcast_id)
+        # The broadcast exists now, so nothing below may lose its id: a lost id
+        # means the next try creates a second broadcast.
+        try:
+            self._update_metadata(broadcast_id, title, start_time.isoformat(), self._load_description())
+        except Exception as exc:  # noqa: BLE001 -- e.g. a description file that won't decode
+            log.error("Description update failed: %s", exc)
+        try:
+            self._upload_random_thumbnail(broadcast_id)
+        except Exception as exc:  # noqa: BLE001 -- e.g. a thumbnail file that can't be read
+            log.error("Thumbnail upload failed: %s", exc)
+        return broadcast_id
 
+    def find_upcoming_broadcast(self, title: str) -> Optional[str]:
+        """Id of an upcoming (created or ready) broadcast with exactly this title, if any."""
+        resp = self._safe("GET", f"{self.BASE}/liveBroadcasts",
+                          params={"part": "id,snippet", "broadcastStatus": "upcoming",
+                                  "maxResults": "50"})
+        for b in (resp or {}).get("items", []):
+            if b.get("snippet", {}).get("title") == title:
+                return b["id"]
+        return None
+
+    def bind_persistent_stream(self, broadcast_id: str) -> bool:
+        """Bind the persistent stream to a broadcast, finding or creating the stream first."""
         if not self.ensure_stream():
             log.error("No stream available to bind")
-            return None
-        if not self.bind_stream(broadcast_id, self.stream_id):
-            return None
-        return broadcast_id
+            return False
+        return self.bind_stream(broadcast_id, self.stream_id)
 
     def _update_metadata(self, broadcast_id: str, title: str,
                          scheduled_start: str, description: str) -> None:
@@ -932,6 +967,17 @@ class StreamScheduler:
         self.next_broadcast_id: Optional[str] = None
         self._last_fired_key: Optional[str] = None   # dedupe guard
 
+        # The slot being handed over to: set at STOP, cleared once it goes live
+        # or the next STOP replaces it. Until then a failed step is retried.
+        self.next_start: Optional[datetime] = None
+        self.next_broadcast_title = ""
+        self.next_create_tried = False   # a create was sent for this slot
+        self.next_bound = False          # persistent stream bound to next_broadcast_id
+        self.setup_done = False          # broadcast bound and OBS started
+        self.go_live_tried = False       # a go-live was tried since the setup
+        self.retry_at: Optional[datetime] = None
+        self.retry_delay = RETRY_DELAY_MIN_SECONDS
+
     # -- schedule ------------------------------------------------------------
 
     def _build_events(self) -> List[ScheduledEvent]:
@@ -1040,6 +1086,14 @@ class StreamScheduler:
     def start_obs_with_key(self, stream_key: str) -> bool:
         if not self.ensure_obs():
             return False
+        # OBS refuses new stream settings while it is streaming, which it can
+        # still be if the stop at STOP did not take.
+        if self.obs.is_streaming():
+            log.warning("OBS is still streaming; stopping it before setting the key")
+            self.obs.stop_streaming()
+            self.wait_for_obs_stop()
+            if not self.ensure_obs():
+                return False
         if not self.obs.set_stream_settings(stream_key):
             log.error("Failed to set OBS stream key")
             return False
@@ -1050,6 +1104,14 @@ class StreamScheduler:
         return True
 
     def create_next_stream(self, target_start: dt_time) -> bool:
+        """At STOP: record the slot that starts at target_start, then prepare it.
+        The slot is kept until it goes live or the next STOP, so a failure here
+        is retried rather than waiting for the next scheduled handover."""
+        if self.next_broadcast_id:
+            log.warning("Broadcast '%s' id=%s was never taken live; it stays on the "
+                        "channel as upcoming until deleted by hand",
+                        self.next_broadcast_title, self.next_broadcast_id)
+
         now = datetime.now(timezone.utc)
         next_start = datetime.combine(now.date(), target_start, timezone.utc)
         if next_start <= now:
@@ -1063,24 +1125,154 @@ class StreamScheduler:
         else:
             title = f"{BROADCAST_NAME}{TITLE_SEPARATOR}{date_str} {next_start.hour:02d}:{next_start.minute:02d}"
 
-        log.info("Creating next broadcast: %s", title)
+        self.next_start = next_start
         self.next_broadcast_title = title
-        self.next_broadcast_id = self.youtube.create_broadcast(title, next_start, self.category_id)
+        self.next_broadcast_id = None
+        self.next_create_tried = False
+        self.next_bound = False
+        self.setup_done = False
+        self._reset_retry()
+        return self._attempt_setup()
+
+    def prepare_next_broadcast(self) -> bool:
+        """Create the slot's broadcast, bind the stream to it and start OBS.
+
+        Safe to call again after a failure: a broadcast already created for
+        this slot is reused, and a bind that already worked is not repeated.
+        """
+        if not self.next_broadcast_id and self.next_create_tried:
+            # An earlier try may have created it and then lost the reply.
+            self.next_broadcast_id = self.youtube.find_upcoming_broadcast(self.next_broadcast_title)
+            if self.next_broadcast_id:
+                log.info("Found broadcast %s from an earlier try", self.next_broadcast_id)
+
         if not self.next_broadcast_id:
-            log.error("Failed to create next broadcast")
-            return False
+            # A retry can run after the slot's start time. YouTube only takes a
+            # scheduled start in the future, so keep the slot's title but
+            # schedule it a minute ahead.
+            self.next_create_tried = True
+            now = datetime.now(timezone.utc)
+            scheduled = max(self.next_start, now + timedelta(minutes=1))
+            log.info("Creating next broadcast: %s", self.next_broadcast_title)
+            self.next_broadcast_id = self.youtube.create_broadcast(
+                self.next_broadcast_title, scheduled, self.category_id)
+            if not self.next_broadcast_id:
+                log.error("Failed to create next broadcast")
+                return False
+        elif not self.next_bound:
+            log.info("Reusing broadcast %s, created earlier for this slot",
+                     self.next_broadcast_id)
+
+        if not self.next_bound:
+            if not self.youtube.bind_persistent_stream(self.next_broadcast_id):
+                return False
+            self.next_bound = True
 
         if self.youtube.stream_key and not self.start_obs_with_key(self.youtube.stream_key):
             log.error("Failed to start OBS with stream key")
             return False
 
-        log.info("Next broadcast ready for %s", next_start.strftime("%Y-%m-%d %H:%M:%S UTC"))
+        log.info("Next broadcast ready for %s", self.next_start.strftime("%Y-%m-%d %H:%M:%S UTC"))
         return True
 
-    def start_next_stream(self, target_time: Optional[datetime] = None) -> bool:
+    # -- retries -------------------------------------------------------------
+
+    def _schedule_retry(self) -> None:
+        self.retry_at = datetime.now(timezone.utc) + timedelta(seconds=self.retry_delay)
+        log.warning("Handover for '%s' failed; retrying at %s",
+                    self.next_broadcast_title, self.retry_at.strftime("%H:%M:%S UTC"))
+        self.retry_delay = min(self.retry_delay * 2, RETRY_DELAY_MAX_SECONDS)
+
+    def _reset_retry(self) -> None:
+        self.retry_at = None
+        self.retry_delay = RETRY_DELAY_MIN_SECONDS
+
+    def _attempt_setup(self) -> bool:
+        try:
+            self.setup_done = self.prepare_next_broadcast()
+        except Exception as exc:  # noqa: BLE001 -- a failure here is retried
+            log.exception("Error preparing next broadcast: %s", exc)
+            self.setup_done = False
+        if self.setup_done:
+            self.go_live_tried = False
+            self._reset_retry()
+            # A setup that finished once START's firing window had opened can
+            # miss START (the loop only looks ahead), so hand it to the retry
+            # path, which goes live straight away.
+            now = datetime.now(timezone.utc)
+            if now >= self.next_start - timedelta(seconds=SCHEDULE_TOLERANCE_SECONDS):
+                self.retry_at = now
+        else:
+            self._schedule_retry()
+        return self.setup_done
+
+    def _attempt_go_live(self, attempts: int, target_time: Optional[datetime] = None) -> bool:
+        self.go_live_tried = True
+        try:
+            live = self.start_next_stream(target_time=target_time, attempts=attempts)
+        except Exception as exc:  # noqa: BLE001 -- a failure here is retried
+            log.exception("Error going live: %s", exc)
+            live = False
+        if live:
+            self.next_start = None
+            self.next_bound = False
+            self.setup_done = False
+            self._reset_retry()
+        else:
+            self._schedule_retry()
+        return live
+
+    def _end_unended_broadcast(self) -> None:
+        """End a broadcast that failed to end at STOP, so it does not run on
+        past 12 hours. Tried at each retry and before each go-live."""
+        if self.current_broadcast_id:
+            log.info("Ending broadcast %s, which did not end at STOP", self.current_broadcast_id)
+            if self.youtube.end_broadcast(self.current_broadcast_id):
+                self.current_broadcast_id = None
+
+    def _next_stop(self, now: datetime) -> Optional[datetime]:
+        stops = [e.next_occurrence(now) for e in self.events if e.event_type == "STOP"]
+        return min(stops) if stops else None
+
+    def retry_handover(self) -> None:
+        """Try the failed part of the handover again: set-up first if that is
+        what failed, then going live once the slot's start time has come."""
+        now = datetime.now(timezone.utc)
+        next_stop = self._next_stop(now)
+        if next_stop and (next_stop - now).total_seconds() < RETRY_QUIET_SECONDS:
+            log.error("Next stop at %s is too close to retry '%s'; leaving it to that handover",
+                      next_stop.strftime("%H:%M:%S UTC"), self.next_broadcast_title)
+            self._reset_retry()
+            return
+
+        log.info("Retrying handover for '%s'", self.next_broadcast_title)
+        self._end_unended_broadcast()
+        if not self.setup_done and not self._attempt_setup():
+            return
+
+        lead = timedelta(seconds=SCHEDULE_TOLERANCE_SECONDS)
+        if datetime.now(timezone.utc) < self.next_start - lead:
+            return                        # the START event will take it live
+
+        # The START event has passed or is about to; go live from here and mark
+        # that START as done so it does not fire a second time.
+        self._last_fired_key = self._fire_key("START", self.next_start)
+        # After a failed go-live, check OBS is still sending. Not before one:
+        # OBS was started moments ago, and reads as not streaming while it connects.
+        if self.go_live_tried and self.ensure_obs() and not self.obs.is_streaming():
+            log.warning("OBS is not streaming; starting it again")
+            if not self.start_obs_with_key(self.youtube.stream_key):
+                self._schedule_retry()
+                return
+        self._attempt_go_live(RETRY_GO_LIVE_ATTEMPTS, target_time=self.next_start)
+
+    def start_next_stream(self, target_time: Optional[datetime] = None,
+                          attempts: int = 30) -> bool:
         if not self.next_broadcast_id:
             log.warning("No next broadcast to start")
             return False
+
+        self._end_unended_broadcast()
 
         stream_id = self.youtube.stream_id
         if not (stream_id and self.youtube.wait_for_stream_active(stream_id)):
@@ -1107,25 +1299,28 @@ class StreamScheduler:
             else:
                 log.info("Past go-live lead by %.1fs; going live immediately", -wait)
 
-        for attempt in range(1, 31):
-            log.info("Going live (attempt %d/30)", attempt)
+        for attempt in range(1, attempts + 1):
+            log.info("Going live (attempt %d/%d)", attempt, attempts)
             if self.youtube.transition(self.next_broadcast_id, "live"):
-                note_stream(self.next_broadcast_id, getattr(self, "next_broadcast_title", ""), time.time())
+                note_stream(self.next_broadcast_id, self.next_broadcast_title, time.time())
+                if self.current_broadcast_id:
+                    log.error("Broadcast %s could not be ended; end it by hand in YouTube Studio",
+                              self.current_broadcast_id)
                 self.current_broadcast_id = self.next_broadcast_id
                 self.next_broadcast_id = None
                 log.info("*** STREAM IS LIVE ***")
                 return True
-            if attempt < 30:
+            if attempt < attempts:
                 time.sleep(10)
 
         # v1 called exit(1) here; instead we log and let the loop survive.
-        log.critical("Unable to transition to live after 30 attempts; abandoning this cycle")
+        log.critical("Unable to transition to live after %d attempts", attempts)
         return False
 
     # -- main loop -----------------------------------------------------------
 
-    def _fire_key(self, event: ScheduledEvent, when: datetime) -> str:
-        return f"{event.event_type}@{when.strftime('%Y-%m-%dT%H:%M')}"
+    def _fire_key(self, event_type: str, when: datetime) -> str:
+        return f"{event_type}@{when.strftime('%Y-%m-%dT%H:%M')}"
 
     # Longest single idle sleep. Bounds clock-drift exposure and gives a
     # heartbeat log line ~twice an hour, while keeping wake-ups minimal.
@@ -1145,6 +1340,10 @@ class StreamScheduler:
         while True:
             try:
                 now = datetime.now(timezone.utc)
+                if self.next_start and self.retry_at and now >= self.retry_at:
+                    self.retry_handover()
+                    continue
+
                 event, when = self.next_event(now)
                 if not event:
                     log.warning("No scheduled events")
@@ -1155,6 +1354,8 @@ class StreamScheduler:
 
                 if seconds > SCHEDULE_TOLERANCE_SECONDS:
                     nap = min(seconds - SCHEDULE_TOLERANCE_SECONDS, self.MAX_IDLE_SLEEP)
+                    if self.retry_at:                       # wake for a pending retry
+                        nap = min(nap, max(0.0, (self.retry_at - now).total_seconds()))
                     if nap >= 60:
                         log.info("Next event %s in %s - sleeping %.0fs",
                                  event.event_type,
@@ -1163,7 +1364,7 @@ class StreamScheduler:
                     continue
 
                 # Within the firing window.
-                key = self._fire_key(event, when)
+                key = self._fire_key(event.event_type, when)
                 if key == self._last_fired_key:
                     time.sleep(SCHEDULE_TOLERANCE_SECONDS)   # let the minute pass
                     continue
@@ -1172,10 +1373,10 @@ class StreamScheduler:
                 if event.event_type == "STOP":
                     self.stop_current_stream()
                     self.create_next_stream(event.original_start_time)
-                elif self.next_broadcast_id:
-                    self.start_next_stream(target_time=when)
-                else:
+                elif self.next_start is None:
                     log.warning("START fired but no broadcast was prepared")
+                elif self.setup_done or self._attempt_setup():
+                    self._attempt_go_live(attempts=30, target_time=when)
             except Exception as exc:
                 log.exception("Unexpected error in main loop: %s", exc)
                 time.sleep(5)
