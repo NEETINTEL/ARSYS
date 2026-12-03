@@ -15,7 +15,7 @@ Twice a day, at times you set, ARSYS:
 
 Each broadcast stays under 12 hours, so YouTube archives all of them.
 
-If creating or binding the broadcast, starting OBS or going live fails, it is tried again after 1 minute, then 2, 4, 8 and so on, up to 30 minutes apart, until it works or the next handover is close. A retry reuses the broadcast already created for that slot rather than creating another. If the old broadcast fails to end, ending it is tried again at each retry and just before the new one goes live.
+If creating or binding the broadcast, starting OBS or going live fails, it is tried again after 1 minute, then 2, 4, 8 and so on, up to 30 minutes apart, until it works or the next handover is close. A retry reuses the broadcast already created for that slot rather than creating another. If the old broadcast fails to end, ending it is tried again at each retry, just before the new one goes live and, if it is still running after that, at the same intervals for up to 24 hours. If OBS can't be restarted but YouTube is still receiving its stream, the handover goes ahead without the restart.
 
 ## Requirements
 
@@ -49,11 +49,14 @@ All of it is at the top of `stopstarter.py`.
 | `SCHEDULE_SETS` | 11:56 to 12:00 and 23:56 to 00:00 | Pairs of stop time and start time, in UTC |
 | `GO_LIVE_LEAD_SECONDS` | `2` | How early the go-live call is sent, so the broadcast lands on the scheduled second |
 | `YOUTUBE_CATEGORY_ID` | `"28"` | 28 is Science & Technology, 25 is News & Politics |
-| `REUSE_STREAM` | `True` | Reuse one stream and key. Off, a new stream is made each cycle |
+| `REUSE_STREAM` | `True` | Reuse one stream and key. Off, a new stream is made each time the script is started, then used until it is closed |
 | `DISABLE_MONITOR_STREAM` | `True` | Go from ready straight to live, with no testing stage |
 | `RETRY_DELAY_MIN_SECONDS` | `60` | Wait before the first retry of a failed handover. It doubles after each failed retry |
 | `RETRY_DELAY_MAX_SECONDS` | `1800` | Longest wait between retries |
 | `RETRY_GO_LIVE_ATTEMPTS` | `5` | Go-live calls in each retry. The scheduled go-live makes 30 |
+| `RETRY_QUIET_SECONDS` | `900` | No retry starts this close to the next scheduled stop, and one that has run into this time does not go live |
+| `RETRY_END_GIVE_UP_SECONDS` | `86400` | How long ending a broadcast that will not end is tried before giving up |
+| `OBS_STOP_SETTLE_SECONDS` | `150` | How long after OBS is told to stop before YouTube's word that the stream is active is trusted again. Keep it at least a minute shorter than the time from a stop time to its start time, and longer than any Stream Delay set in OBS |
 
 Logs go to the console and to `logs/stopstarter.log`. Each broadcast that goes live is also noted in `logs/streams.jsonl`.
 
@@ -71,6 +74,8 @@ Version 2 is a rewrite of the same single file. The folder layout and `passwords
 
 * No retry starts in the last 15 minutes before the next scheduled stop. A handover still failing by then is given up, and the next one starts fresh.
 * A broadcast created for a handover that never went live is left on the channel as "upcoming" and has to be deleted by hand.
+* If OBS goes on streaming for longer than `OBS_STOP_SETTLE_SECONDS` after it is told to stop and then stops by itself, the next broadcast can go live and then lose its stream until the next handover, as in version 2.0.0. A Stream Delay longer than that setting does this, and so does an OBS that is busy for minutes before it carries out the stop.
+* The handover in progress is kept in memory only. If the script is restarted between a stop and the go-live after it, or while a failed handover is being retried, nothing goes live until the next handover.
 
 ## Credits
 

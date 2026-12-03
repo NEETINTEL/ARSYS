@@ -102,9 +102,20 @@ RETRY_DELAY_MIN_SECONDS = 60
 RETRY_DELAY_MAX_SECONDS = 30 * 60
 # Go-live attempts in each retry. The scheduled go-live makes 30.
 RETRY_GO_LIVE_ATTEMPTS = 5
-# No retry starts this close to the next scheduled stop, so a slow retry
-# cannot run into the next handover.
+# No retry starts this close to the next scheduled stop, and one that has run
+# into this time does not go live, to keep a slow retry from running into the
+# next handover.
 RETRY_QUIET_SECONDS = 15 * 60
+# A broadcast that will not end is given up on after this long.
+RETRY_END_GIVE_UP_SECONDS = 24 * 60 * 60
+# How long after OBS was told to stop before YouTube's word that the stream is
+# active is taken to mean OBS is still sending. Sooner than this it can be
+# describing a stream that has just ended, or one that is about to. Keep it
+# longer than any Stream Delay set in OBS, and at least a minute shorter than
+# the time from a stop time to its start time, or it is not over when START
+# comes (the stop fires at second 48 of its minute, START 10 seconds before
+# its time).
+OBS_STOP_SETTLE_SECONDS = 150
 
 # Networking -----------------------------------------------------------------
 # (connect timeout, read timeout) seconds for every YouTube HTTP request.
@@ -260,6 +271,10 @@ class YouTubeAPI:
 
         self._load_client_secrets(client_secrets_file)
         self.session = self._build_session()
+        # For the two calls that create something (a broadcast, a stream). It
+        # does not resend a POST whose reply fails to arrive: YouTube may have
+        # acted on the first one, and a resend would create a second.
+        self.insert_session = self._build_session(resend_posts=False)
 
         # Persistent stream state (re-architecture).
         self.stream_id: Optional[str] = None
@@ -275,15 +290,23 @@ class YouTubeAPI:
         self.client_secret = info["client_secret"]
 
     @staticmethod
-    def _build_session() -> requests.Session:
+    def _build_session(resend_posts: bool = True) -> requests.Session:
+        """A session that retries transient failures by itself. A request that
+        never reached YouTube (a connection error) is always sent again. One
+        whose reply was lost or was a 5xx is sent again only for the methods
+        listed, which is every method unless resend_posts is off. With it off,
+        nothing is sent again after any other error either, such as a reply
+        damaged on the way."""
         session = requests.Session()
+        methods = ["GET", "PUT"] + (["POST"] if resend_posts else [])
         retry = Retry(
             total=4,
             connect=4,
             read=4,
+            other=None if resend_posts else 0,
             backoff_factor=1.5,                       # 0, 1.5, 3, 6s ...
             status_forcelist=(500, 502, 503, 504),    # transient server errors
-            allowed_methods=frozenset(["GET", "POST", "PUT"]),
+            allowed_methods=frozenset(methods),
             raise_on_status=False,
         )
         adapter = HTTPAdapter(max_retries=retry)
@@ -328,10 +351,12 @@ class YouTubeAPI:
         json_body: Optional[dict] = None,
         files: Optional[dict] = None,
         _retry_auth: bool = True,
+        once: bool = False,
     ) -> Optional[dict]:
         """Authenticated request. Returns parsed JSON ({} for empty bodies),
         or None on a handled failure. Raises YouTubeError for API errors that
-        carry a reason the caller may want to branch on."""
+        carry a reason the caller may want to branch on. With once, a POST
+        whose reply is lost is not sent a second time (see insert_session)."""
         if not self._ensure_token():
             return None
 
@@ -339,8 +364,9 @@ class YouTubeAPI:
         if json_body is not None:
             headers["Content-Type"] = "application/json"
 
+        session = self.insert_session if once else self.session
         try:
-            resp = self.session.request(
+            resp = session.request(
                 method,
                 url,
                 headers=headers,
@@ -357,7 +383,8 @@ class YouTubeAPI:
             log.info("401 received; forcing token refresh and retrying once")
             self.access_token = None
             if self._refresh_token():
-                return self._request(method, url, params, json_body, files, _retry_auth=False)
+                return self._request(method, url, params, json_body, files,
+                                     _retry_auth=False, once=once)
             return None
 
         if not resp.ok:
@@ -379,7 +406,8 @@ class YouTubeAPI:
             errors = err.get("errors") or []
             reason = errors[0].get("reason", "") if errors else err.get("status", "")
             return reason, message
-        except ValueError:
+        except (ValueError, AttributeError, TypeError, IndexError, KeyError):
+            # Not JSON, or JSON that is not shaped like one of Google's errors.
             return "", resp.text
 
     def _safe(self, *args, **kwargs) -> Optional[dict]:
@@ -394,26 +422,79 @@ class YouTubeAPI:
     # -- broadcasts ----------------------------------------------------------
 
     def list_live_broadcasts(self) -> List[dict]:
+        """The plain list of the channel's broadcasts: the first 50 of all of
+        them, finished ones included, in no documented order."""
         resp = self._safe("GET", f"{self.BASE}/liveBroadcasts",
                            params={"part": "id,snippet,status", "mine": "true",
                                    "maxResults": "50"})
-        return resp.get("items", []) if resp else []
+        return (resp.get("items") or []) if resp else []
+
+    def list_broadcasts_with_status(self, wanted: str) -> List[dict]:
+        """Every broadcast YouTube lists as "active" (live) or "upcoming" (not
+        started), page by page. A call that fails ends the list there."""
+        params = {"part": "id,snippet,status", "broadcastStatus": wanted, "maxResults": "50"}
+        items: List[dict] = []
+        for _ in range(40):                       # 2,000 broadcasts: far more than any channel's
+            resp = self._safe("GET", f"{self.BASE}/liveBroadcasts", params=params)
+            if not resp:
+                break
+            items.extend(resp.get("items") or [])
+            if not resp.get("nextPageToken"):
+                break
+            params = dict(params, pageToken=resp["nextPageToken"])
+        return items
+
+    # Which broadcast to adopt on startup: a live one before one being tested
+    # before one that has not started.
+    _ADOPT_RANK = {"live": 2, "testing": 1, "ready": 0, "created": 0}
 
     def find_managed_broadcast(self) -> Optional[dict]:
-        """Find an active broadcast with our name (or an earlier one) to adopt on startup."""
-        for b in self.list_live_broadcasts():
-            title = b.get("snippet", {}).get("title", "")
-            status = b.get("status", {}).get("lifeCycleStatus", "")
-            ours = any(name in title for name in [BROADCAST_NAME] + PREVIOUS_BROADCAST_NAMES)
-            if ours and status in ("created", "ready", "testing", "live"):
-                log.info("Adopting existing broadcast '%s' (%s) id=%s", title, status, b["id"])
-                return b
-        return None
+        """Find a broadcast with our name (or an earlier one) to adopt on startup:
+        the live one if there is one, otherwise one that has not started.
+
+        The live broadcasts and the upcoming ones are asked for by status, and
+        the plain list is read as well, as it was before. On its own the plain
+        list is not enough: it holds 50 of all the channel's broadcasts in no
+        documented order, so the live one need not be in it, and an old one
+        that never started can come ahead of it. Of several live broadcasts
+        the one that started last is taken, and of several that have not
+        started, the one scheduled last.
+        """
+        names = [BROADCAST_NAME] + PREVIOUS_BROADCAST_NAMES
+        found: Dict[str, Tuple[int, str, str, str, dict]] = {}   # id -> rank, time, status, title
+        for b in (self.list_broadcasts_with_status("active")
+                  + self.list_broadcasts_with_status("upcoming")
+                  + self.list_live_broadcasts()):
+            if not isinstance(b, dict) or not b.get("id"):
+                continue
+            snippet = b.get("snippet") or {}
+            title = str(snippet.get("title") or "")
+            status = (b.get("status") or {}).get("lifeCycleStatus")
+            if status in self._ADOPT_RANK and any(name in title for name in names):
+                when = snippet.get("actualStartTime" if status == "live" else "scheduledStartTime")
+                found.setdefault(b["id"], (self._ADOPT_RANK[status], str(when or ""), status, title, b))
+        if not found:
+            return None
+
+        _, _, status, title, best = max(found.values(), key=lambda f: f[:2])
+        live = [i for i, f in found.items() if f[2] == "live"]
+        if len(live) > 1:
+            log.warning("%d live broadcasts have the name; managing the one that started last. "
+                        "Not managed: %s", len(live),
+                        ", ".join(i for i in live if i != best["id"]))
+        log.info("Adopting existing broadcast '%s' (%s) id=%s", title, status, best["id"])
+        return best
 
     def _load_description(self) -> str:
         try:
-            with open(DESCRIPTION_FILE, "r") as f:
-                return f.read()
+            try:
+                # UTF-8, with or without a byte-order mark, whatever the
+                # system's own encoding is (cp1252 on most Windows set-ups).
+                with open(DESCRIPTION_FILE, "r", encoding="utf-8-sig") as f:
+                    return f.read()
+            except UnicodeDecodeError:
+                with open(DESCRIPTION_FILE, "r") as f:   # saved in the system's encoding
+                    return f.read()
         except FileNotFoundError:
             log.warning("Description file missing: %s", DESCRIPTION_FILE)
             return "Live stream"
@@ -448,34 +529,52 @@ class YouTubeAPI:
             "contentDetails": content_details,
         }
         resp = self._safe("POST", f"{self.BASE}/liveBroadcasts",
-                          params={"part": "snippet,status,contentDetails"}, json_body=body)
+                          params={"part": "snippet,status,contentDetails"}, json_body=body,
+                          once=True)
         if not resp:
             return None
 
         broadcast_id = resp["id"]
         log.info("Created broadcast '%s' id=%s", title, broadcast_id)
+        self.set_description_and_thumbnail(broadcast_id, title, start_time.isoformat())
+        return broadcast_id
 
-        # The broadcast exists now, so nothing below may lose its id: a lost id
-        # means the next try creates a second broadcast.
+    def set_description_and_thumbnail(self, broadcast_id: str, title: str,
+                                      scheduled_start: str) -> None:
+        """Give a new broadcast its description and thumbnail. Nothing here may
+        raise: the broadcast exists, and losing its id means the next try
+        creates a second one."""
         try:
-            self._update_metadata(broadcast_id, title, start_time.isoformat(), self._load_description())
+            self._update_metadata(broadcast_id, title, scheduled_start, self._load_description())
         except Exception as exc:  # noqa: BLE001 -- e.g. a description file that won't decode
             log.error("Description update failed: %s", exc)
         try:
             self._upload_random_thumbnail(broadcast_id)
         except Exception as exc:  # noqa: BLE001 -- e.g. a thumbnail file that can't be read
             log.error("Thumbnail upload failed: %s", exc)
-        return broadcast_id
 
-    def find_upcoming_broadcast(self, title: str) -> Optional[str]:
-        """Id of an upcoming (created or ready) broadcast with exactly this title, if any."""
-        resp = self._safe("GET", f"{self.BASE}/liveBroadcasts",
-                          params={"part": "id,snippet", "broadcastStatus": "upcoming",
-                                  "maxResults": "50"})
-        for b in (resp or {}).get("items", []):
-            if b.get("snippet", {}).get("title") == title:
-                return b["id"]
-        return None
+    def find_upcoming_broadcast(self, title: str) -> Tuple[bool, Optional[dict]]:
+        """Look for an upcoming (created or ready) broadcast with exactly this title.
+
+        Returns (looked, broadcast). looked is False when a list call itself
+        failed, so the caller can tell "there is none" from "couldn't tell".
+        Only a failed call is "couldn't tell": an answer with no list in it,
+        or with an entry that can't be read, is taken as "there is none".
+        YouTube gives at most 50 at a time, so every page is read: a channel
+        can hold more upcoming broadcasts than that.
+        """
+        params = {"part": "id,snippet", "broadcastStatus": "upcoming", "maxResults": "50"}
+        for _ in range(40):                       # 2,000 broadcasts: far more than any channel's
+            resp = self._safe("GET", f"{self.BASE}/liveBroadcasts", params=params)
+            if resp is None:
+                return False, None
+            for b in resp.get("items") or []:
+                if b.get("id") and (b.get("snippet") or {}).get("title") == title:
+                    return True, b
+            if not resp.get("nextPageToken"):
+                break
+            params = dict(params, pageToken=resp["nextPageToken"])
+        return True, None
 
     def bind_persistent_stream(self, broadcast_id: str) -> bool:
         """Bind the persistent stream to a broadcast, finding or creating the stream first."""
@@ -587,7 +686,7 @@ class YouTubeAPI:
                     "resolution": "variable"},
         }
         resp = self._safe("POST", f"{self.BASE}/liveStreams",
-                          params={"part": "snippet,cdn"}, json_body=body)
+                          params={"part": "snippet,cdn"}, json_body=body, once=True)
         if not resp:
             log.error("Failed to create stream")
             return False
@@ -605,6 +704,16 @@ class YouTubeAPI:
             return True
         log.error("Failed to bind stream to broadcast")
         return False
+
+    def get_stream_status(self, stream_id: Optional[str]) -> Optional[str]:
+        """The stream's status ("active" while YouTube is receiving it), or
+        None if it can't be read."""
+        if not stream_id:
+            return None
+        resp = self._safe("GET", f"{self.BASE}/liveStreams",
+                          params={"part": "status", "id": stream_id})
+        items = resp.get("items", []) if resp else []
+        return items[0].get("status", {}).get("streamStatus") if items else None
 
     def wait_for_stream_active(self, stream_id: str, max_wait: int = 240) -> bool:
         log.info("Waiting for stream %s to go active...", stream_id)
@@ -909,9 +1018,11 @@ class OBSWebSocket:
             "streamServiceSettings": {"server": server_url, "key": stream_key},
         })
 
-    def is_streaming(self) -> bool:
+    def is_streaming(self) -> Optional[bool]:
+        """True or False as OBS reports it. None, which also counts as false,
+        when OBS gave no answer: no connection, a dead one, or no reply in time."""
         if not self.authenticated:
-            return False
+            return None
         try:
             request_id = uuid.uuid4().hex
             self._send_json({"op": self.OP_REQUEST,
@@ -920,11 +1031,11 @@ class OBSWebSocket:
             resp = self._await_response(request_id, timeout=5)
             if resp:
                 return bool(resp.get("d", {}).get("responseData", {}).get("outputActive", False))
-            return False
+            return None
         except Exception as exc:
             if self._is_conn_error(exc):
                 self.authenticated = False
-            return False
+            return None
 
     def close(self) -> None:
         if self.socket:
@@ -973,10 +1084,19 @@ class StreamScheduler:
         self.next_broadcast_title = ""
         self.next_create_tried = False   # a create was sent for this slot
         self.next_bound = False          # persistent stream bound to next_broadcast_id
-        self.setup_done = False          # broadcast bound and OBS started
+        self.next_obs_tried = False      # OBS was told to restart for this slot
+        self.setup_done = False          # broadcast bound and OBS sending
         self.go_live_tried = False       # a go-live was tried since the setup
         self.retry_at: Optional[datetime] = None
         self.retry_delay = RETRY_DELAY_MIN_SECONDS
+
+        # Broadcasts that should be over but would not end, each with the time
+        # to stop trying. Ending them is retried until then.
+        self.unended: Dict[str, datetime] = {}
+        # When OBS last may have stopped sending because it was told to, and
+        # whether it was still streaming once the wait after that was over.
+        self._obs_settle_from = 0.0
+        self._obs_ignoring_stop = False
 
     # -- schedule ------------------------------------------------------------
 
@@ -1052,69 +1172,129 @@ class StreamScheduler:
 
     # -- stop side -----------------------------------------------------------
 
-    def wait_for_obs_stop(self, max_wait: int = 30, interval: int = 2) -> None:
+    def wait_for_obs_stop(self, max_wait: int = 30, interval: int = 2) -> bool:
+        """Wait for OBS to stop streaming. False if it is still streaming when
+        the wait is over, True if it has stopped or can't be asked."""
         log.info("Verifying OBS has stopped...")
         deadline = time.time() + max_wait
         while time.time() < deadline:
             if not self.ensure_obs():
                 log.warning("Can't verify OBS; assuming stopped")
-                return
+                return True
             try:
                 if self.obs.is_streaming():
                     log.info("OBS still streaming; waiting...")
                     time.sleep(interval)
                 else:
                     log.info("OBS has stopped streaming")
-                    return
+                    return True
             except Exception as exc:
                 log.warning("Error checking OBS status (%s); assuming stopped", exc)
-                return
+                return True
         log.warning("OBS-stop wait timed out; proceeding")
+        return False
+
+    def _stop_obs(self) -> float:
+        """Tell OBS to stop streaming. Returns when it was told."""
+        asked = time.time()
+        if not self._obs_ignoring_stop:
+            self._obs_settle_from = asked
+        self.obs.stop_streaming()
+        return asked
+
+    def _wait_for_obs_stop(self, asked: float) -> None:
+        """Wait for the stop OBS was told at `asked`, and note how it went.
+
+        _obs_settle_from is when OBS last may have stopped sending. A stop it
+        obeyed, or could not be asked about, counts from when it was told.
+        Stops it streamed straight through count from the first of them:
+        telling an OBS that is not listening again changes nothing, while a
+        stop that is only slow is forced by OBS when it is told a second time.
+        """
+        if self.wait_for_obs_stop():
+            self._obs_settle_from = asked
+            self._obs_ignoring_stop = False
+        else:
+            self._obs_ignoring_stop = True
+
+    def _obs_streaming(self) -> Optional[bool]:
+        """Ask OBS whether it is streaming: True, False, or None if it can't
+        be asked. No answer on a connection that looked fine means that
+        connection has died or stuck, so OBS is asked once more on a new one."""
+        if not self.ensure_obs():
+            return None
+        streaming = self.obs.is_streaming()
+        if streaming is None or not self.obs.authenticated:
+            self.obs.close()
+            if not self.ensure_obs():
+                return None
+            streaming = self.obs.is_streaming()
+            if not self.obs.authenticated:
+                return None
+        return streaming
+
+    def _end_broadcast(self, broadcast_id: str) -> bool:
+        """End a broadcast. A failure of any kind is a False, never an
+        exception: no later step of a handover may be lost because an old
+        broadcast would not end."""
+        try:
+            return self.youtube.end_broadcast(broadcast_id)
+        except Exception as exc:  # noqa: BLE001
+            log.error("Error ending broadcast %s: %s", broadcast_id, exc)
+            return False
 
     def stop_current_stream(self) -> None:
         log.info("== STOP: tearing down current stream ==")
-        self.obs.stop_streaming()
+        self._obs_ignoring_stop = False      # a new handover: judge OBS afresh
+        asked = self._stop_obs()
         if self.current_broadcast_id:
-            if self.youtube.end_broadcast(self.current_broadcast_id):
-                self.current_broadcast_id = None
-            else:
+            if not self._end_broadcast(self.current_broadcast_id):
                 log.warning("Failed to end YouTube broadcast %s", self.current_broadcast_id)
-        self.wait_for_obs_stop()
+                self._keep_ending(self.current_broadcast_id)
+            self.current_broadcast_id = None
+        self._wait_for_obs_stop(asked)
 
     # -- start side ----------------------------------------------------------
 
     def start_obs_with_key(self, stream_key: str) -> bool:
-        if not self.ensure_obs():
+        streaming = self._obs_streaming()
+        if not self.obs.authenticated:
             return False
         # OBS refuses new stream settings while it is streaming, which it can
         # still be if the stop at STOP did not take.
-        if self.obs.is_streaming():
+        if streaming:
             log.warning("OBS is still streaming; stopping it before setting the key")
-            self.obs.stop_streaming()
-            self.wait_for_obs_stop()
+            self._wait_for_obs_stop(self._stop_obs())
             if not self.ensure_obs():
                 return False
         if not self.obs.set_stream_settings(stream_key):
             log.error("Failed to set OBS stream key")
             return False
         if not self.obs.start_streaming():
-            log.error("Failed to start OBS streaming")
-            return False
+            # A start whose reply was lost has still started OBS, which then
+            # refuses the next one as already under way.
+            if not self._obs_streaming():
+                log.error("Failed to start OBS streaming")
+                return False
+            log.warning("OBS reported no start, but it is streaming")
         log.info("OBS streaming started")
         return True
 
-    def create_next_stream(self, target_start: dt_time) -> bool:
+    def create_next_stream(self, target_start: dt_time,
+                           stop_time: Optional[datetime] = None) -> bool:
         """At STOP: record the slot that starts at target_start, then prepare it.
         The slot is kept until it goes live or the next STOP, so a failure here
-        is retried rather than waiting for the next scheduled handover."""
+        is retried rather than waiting for the next scheduled handover.
+        stop_time is when that STOP was scheduled."""
         if self.next_broadcast_id:
-            log.warning("Broadcast '%s' id=%s was never taken live; it stays on the "
-                        "channel as upcoming until deleted by hand",
-                        self.next_broadcast_title, self.next_broadcast_id)
+            self._settle_leftover()
 
-        now = datetime.now(timezone.utc)
-        next_start = datetime.combine(now.date(), target_start, timezone.utc)
-        if next_start <= now:
+        # The slot is the first target_start after its STOP, not after now: a
+        # stop that runs past the start time must not move the slot, and its
+        # title, to the next day.
+        base = stop_time or datetime.now(timezone.utc)
+        next_start = datetime.combine(base.date(), target_start, timezone.utc)
+        if next_start <= base:
             next_start += timedelta(days=1)
 
         date_str = next_start.strftime("%y%m%d")
@@ -1130,9 +1310,34 @@ class StreamScheduler:
         self.next_broadcast_id = None
         self.next_create_tried = False
         self.next_bound = False
+        self.next_obs_tried = False
         self.setup_done = False
+        self.go_live_tried = False
         self._reset_retry()
         return self._attempt_setup()
+
+    def _settle_leftover(self) -> None:
+        """At STOP: the broadcast prepared for the slot now over was never seen
+        to go live. If a go-live was sent for it, it may be live all the same,
+        YouTube having acted on a call whose reply was lost, and then it has
+        to be ended like any other."""
+        broadcast_id, title = self.next_broadcast_id, self.next_broadcast_title
+        if not self.go_live_tried:
+            log.warning("Broadcast '%s' id=%s was never taken live; it stays on the "
+                        "channel as upcoming until deleted by hand", title, broadcast_id)
+            return
+        log.warning("Broadcast '%s' id=%s was never seen to go live; ending it in case it did",
+                    title, broadcast_id)
+        if not self._end_or_drop(broadcast_id):
+            self._keep_ending(broadcast_id)
+
+    def _broadcast_status(self, broadcast_id: str) -> Optional[str]:
+        """A broadcast's status on YouTube, or None if it can't be read."""
+        try:
+            return self.youtube.get_broadcast_status(broadcast_id)
+        except Exception as exc:  # noqa: BLE001
+            log.error("Error reading the status of broadcast %s: %s", broadcast_id, exc)
+            return None
 
     def prepare_next_broadcast(self) -> bool:
         """Create the slot's broadcast, bind the stream to it and start OBS.
@@ -1141,21 +1346,26 @@ class StreamScheduler:
         this slot is reused, and a bind that already worked is not repeated.
         """
         if not self.next_broadcast_id and self.next_create_tried:
-            # An earlier try may have created it and then lost the reply.
-            self.next_broadcast_id = self.youtube.find_upcoming_broadcast(self.next_broadcast_title)
-            if self.next_broadcast_id:
+            # An earlier try may have created it and then lost the reply. Only
+            # a lookup that worked can rule that out. Creating again without
+            # one is how duplicates get made, so leave it to the next retry.
+            looked, found = self.youtube.find_upcoming_broadcast(self.next_broadcast_title)
+            if not looked:
+                log.error("Couldn't check for a broadcast from an earlier try; not creating another")
+                return False
+            if found:
+                self.next_broadcast_id = found["id"]
                 log.info("Found broadcast %s from an earlier try", self.next_broadcast_id)
+                # Its reply was lost before the description and thumbnail were set.
+                self.youtube.set_description_and_thumbnail(
+                    self.next_broadcast_id, self.next_broadcast_title,
+                    self._start_for_youtube().isoformat())
 
         if not self.next_broadcast_id:
-            # A retry can run after the slot's start time. YouTube only takes a
-            # scheduled start in the future, so keep the slot's title but
-            # schedule it a minute ahead.
             self.next_create_tried = True
-            now = datetime.now(timezone.utc)
-            scheduled = max(self.next_start, now + timedelta(minutes=1))
             log.info("Creating next broadcast: %s", self.next_broadcast_title)
             self.next_broadcast_id = self.youtube.create_broadcast(
-                self.next_broadcast_title, scheduled, self.category_id)
+                self.next_broadcast_title, self._start_for_youtube(), self.category_id)
             if not self.next_broadcast_id:
                 log.error("Failed to create next broadcast")
                 return False
@@ -1168,20 +1378,67 @@ class StreamScheduler:
                 return False
             self.next_bound = True
 
-        if self.youtube.stream_key and not self.start_obs_with_key(self.youtube.stream_key):
+        if self.youtube.stream_key and not self._obs_step(self.youtube.stream_key):
             log.error("Failed to start OBS with stream key")
             return False
 
         log.info("Next broadcast ready for %s", self.next_start.strftime("%Y-%m-%d %H:%M:%S UTC"))
         return True
 
+    def _start_for_youtube(self) -> datetime:
+        """The start time to give YouTube for the slot being prepared.
+
+        A retry can run close to the slot's start time, or after it. YouTube
+        only takes a scheduled start that is still in the future when the
+        request arrives, and a request can take a minute or more to get
+        through. So a slot less than two minutes off, or already under way,
+        keeps its title but is scheduled five minutes ahead; the broadcast
+        goes live ahead of its scheduled start anyway. This is worked out
+        just before each request that carries it, so that a slow step before
+        the request does not use the five minutes up.
+        """
+        now = datetime.now(timezone.utc)
+        if self.next_start < now + timedelta(minutes=2):
+            return (now + timedelta(minutes=5)).replace(microsecond=0)
+        return self.next_start
+
+    def _obs_step(self, stream_key: str) -> bool:
+        """Have OBS sending on stream_key: restart it, or find it sending.
+
+        OBS is restarted at every handover, but nothing depends on the restart
+        itself. With one stream reused, the key never changes, so an OBS that
+        carried on through the handover is feeding the very stream the new
+        broadcast is bound to. 2.0.0 went live at START without asking how the
+        restart had gone, and that kept the channel up whenever OBS could not
+        be controlled but was still sending. So when the restart fails, or
+        failed on an earlier try, YouTube is asked whether that stream is
+        arriving.
+        """
+        if self.next_obs_tried and self._obs_is_sending():
+            return True                   # leave it be, rather than restart it now
+        self.next_obs_tried = True
+        return self.start_obs_with_key(stream_key) or self._obs_is_sending()
+
+    def _obs_is_sending(self) -> bool:
+        """Whether YouTube is receiving the stream, and can be believed. Soon
+        after OBS was told to stop it can't be: it may be reporting a stream
+        that has just ended, or is about to, as active."""
+        if time.time() - self._obs_settle_from < OBS_STOP_SETTLE_SECONDS:
+            return False
+        if self.youtube.get_stream_status(self.youtube.stream_id) != "active":
+            return False
+        log.warning("OBS was not restarted, but YouTube is receiving its stream; going on with that")
+        return True
+
     # -- retries -------------------------------------------------------------
 
-    def _schedule_retry(self) -> None:
+    def _schedule_retry(self, what: str = "") -> None:
         self.retry_at = datetime.now(timezone.utc) + timedelta(seconds=self.retry_delay)
-        log.warning("Handover for '%s' failed; retrying at %s",
-                    self.next_broadcast_title, self.retry_at.strftime("%H:%M:%S UTC"))
-        self.retry_delay = min(self.retry_delay * 2, RETRY_DELAY_MAX_SECONDS)
+        log.warning("%s failed; retrying at %s",
+                    what or f"Handover for '{self.next_broadcast_title}'",
+                    self.retry_at.strftime("%H:%M:%S UTC"))
+        # Never less than a second, so a delay set to 0 cannot retry without pause.
+        self.retry_delay = max(1, min(self.retry_delay * 2, RETRY_DELAY_MAX_SECONDS))
 
     def _reset_retry(self) -> None:
         self.retry_at = None
@@ -1218,31 +1475,94 @@ class StreamScheduler:
             self.next_bound = False
             self.setup_done = False
             self._reset_retry()
+            if self.unended:
+                self._schedule_retry("Ending the old broadcast")
         else:
             self._schedule_retry()
         return live
 
-    def _end_unended_broadcast(self) -> None:
-        """End a broadcast that failed to end at STOP, so it does not run on
-        past 12 hours. Tried at each retry and before each go-live."""
-        if self.current_broadcast_id:
-            log.info("Ending broadcast %s, which did not end at STOP", self.current_broadcast_id)
-            if self.youtube.end_broadcast(self.current_broadcast_id):
-                self.current_broadcast_id = None
+    def _keep_ending(self, broadcast_id: str) -> None:
+        """Note a broadcast that should be over but would not end."""
+        self.unended.setdefault(
+            broadcast_id,
+            datetime.now(timezone.utc) + timedelta(seconds=RETRY_END_GIVE_UP_SECONDS))
 
-    def _next_stop(self, now: datetime) -> Optional[datetime]:
-        stops = [e.next_occurrence(now) for e in self.events if e.event_type == "STOP"]
-        return min(stops) if stops else None
+    def _end_unended_broadcast(self, near_stop: bool = True) -> None:
+        """End any broadcast that failed to end at STOP, so it does not run on
+        past 12 hours. Tried at each retry, before each go-live and, once the
+        next broadcast is live, at the retry intervals (retry_ending). With
+        near_stop off, no attempt starts close to the next scheduled stop."""
+        for broadcast_id, give_up_at in list(self.unended.items()):
+            if not near_stop and self._stop_is_close():
+                return
+            log.info("Ending broadcast %s, which should be over", broadcast_id)
+            if self._end_or_drop(broadcast_id):
+                del self.unended[broadcast_id]
+            elif datetime.now(timezone.utc) >= give_up_at:
+                log.error("Giving up on ending broadcast %s; end it by hand in YouTube Studio",
+                          broadcast_id)
+                del self.unended[broadcast_id]
+
+    def _end_or_drop(self, broadcast_id: str) -> bool:
+        """Try to end a broadcast. True when there is nothing more to do for
+        it: it has ended, or it was never live and so can't be ended."""
+        if self._end_broadcast(broadcast_id):
+            return True
+        status = self._broadcast_status(broadcast_id)
+        if status in ("complete", "revoked"):
+            log.info("Broadcast %s has ended", broadcast_id)
+            return True
+        if status in ("created", "ready"):
+            log.warning("Broadcast %s was never live, so there is nothing to end; it stays "
+                        "on the channel as upcoming until deleted by hand", broadcast_id)
+            return True
+        return False
+
+    def retry_ending(self) -> None:
+        """With nothing left to hand over, try again to end a broadcast that
+        would not end. Not close to a STOP: the new broadcast is live by now,
+        and a slow call that ran past that STOP would leave it running. The
+        handover after that STOP tries again itself."""
+        self._end_unended_broadcast(near_stop=False)
+        if self.unended and not self._stop_is_close():
+            self._schedule_retry("Ending the old broadcast")
+        else:
+            self._reset_retry()
+
+    def _next_stop(self, after: datetime) -> Tuple[Optional[ScheduledEvent], Optional[datetime]]:
+        """The first scheduled STOP after `after`, and when it is."""
+        stops = [(e.next_occurrence(after), i) for i, e in enumerate(self.events)
+                 if e.event_type == "STOP"]
+        if not stops:
+            return None, None
+        when, i = min(stops)
+        return self.events[i], when
+
+    def _stop_is_close(self) -> bool:
+        """Whether the next scheduled stop is less than RETRY_QUIET_SECONDS away."""
+        now = datetime.now(timezone.utc)
+        _, next_stop = self._next_stop(now)
+        return bool(next_stop) and (next_stop - now).total_seconds() < RETRY_QUIET_SECONDS
+
+    def _leave_to_stop(self, next_stop: Optional[datetime]) -> bool:
+        """True, with the retries called off, if next_stop is less than
+        RETRY_QUIET_SECONDS away or has gone by."""
+        if not next_stop:
+            return False
+        if (next_stop - datetime.now(timezone.utc)).total_seconds() >= RETRY_QUIET_SECONDS:
+            return False
+        log.error("Next stop at %s is too close to retry '%s'; leaving it to that handover",
+                  next_stop.strftime("%H:%M:%S UTC"), self.next_broadcast_title)
+        self._reset_retry()
+        return True
 
     def retry_handover(self) -> None:
         """Try the failed part of the handover again: set-up first if that is
         what failed, then going live once the slot's start time has come."""
-        now = datetime.now(timezone.utc)
-        next_stop = self._next_stop(now)
-        if next_stop and (next_stop - now).total_seconds() < RETRY_QUIET_SECONDS:
-            log.error("Next stop at %s is too close to retry '%s'; leaving it to that handover",
-                      next_stop.strftime("%H:%M:%S UTC"), self.next_broadcast_title)
-            self._reset_retry()
+        # The stop that ends this slot is the first one after the slot starts,
+        # not the one that set the slot up, which fires a few seconds early.
+        _, next_stop = self._next_stop(max(datetime.now(timezone.utc), self.next_start))
+        if self._leave_to_stop(next_stop):
             return
 
         log.info("Retrying handover for '%s'", self.next_broadcast_title)
@@ -1253,18 +1573,23 @@ class StreamScheduler:
         lead = timedelta(seconds=SCHEDULE_TOLERANCE_SECONDS)
         if datetime.now(timezone.utc) < self.next_start - lead:
             return                        # the START event will take it live
+        if self._leave_to_stop(next_stop):
+            return                        # the steps above took too long
 
         # The START event has passed or is about to; go live from here and mark
         # that START as done so it does not fire a second time.
         self._last_fired_key = self._fire_key("START", self.next_start)
         # After a failed go-live, check OBS is still sending. Not before one:
         # OBS was started moments ago, and reads as not streaming while it connects.
-        if self.go_live_tried and self.ensure_obs() and not self.obs.is_streaming():
+        # And only on its own word that it is not: no answer is no reason to
+        # restart an OBS that may well be sending.
+        if (self.go_live_tried and self.youtube.stream_key
+                and self._obs_streaming() is False):
             log.warning("OBS is not streaming; starting it again")
             if not self.start_obs_with_key(self.youtube.stream_key):
                 self._schedule_retry()
                 return
-        self._attempt_go_live(RETRY_GO_LIVE_ATTEMPTS, target_time=self.next_start)
+        self._attempt_go_live(max(1, RETRY_GO_LIVE_ATTEMPTS), target_time=self.next_start)
 
     def start_next_stream(self, target_time: Optional[datetime] = None,
                           attempts: int = 30) -> bool:
@@ -1303,9 +1628,11 @@ class StreamScheduler:
             log.info("Going live (attempt %d/%d)", attempt, attempts)
             if self.youtube.transition(self.next_broadcast_id, "live"):
                 note_stream(self.next_broadcast_id, self.next_broadcast_title, time.time())
-                if self.current_broadcast_id:
-                    log.error("Broadcast %s could not be ended; end it by hand in YouTube Studio",
-                              self.current_broadcast_id)
+                if self.current_broadcast_id:      # was never put through a STOP
+                    self._keep_ending(self.current_broadcast_id)
+                if self.unended:
+                    log.error("Still not ended: %s. Trying again at intervals",
+                              ", ".join(self.unended))
                 self.current_broadcast_id = self.next_broadcast_id
                 self.next_broadcast_id = None
                 log.info("*** STREAM IS LIVE ***")
@@ -1321,6 +1648,33 @@ class StreamScheduler:
 
     def _fire_key(self, event_type: str, when: datetime) -> str:
         return f"{event_type}@{when.strftime('%Y-%m-%dT%H:%M')}"
+
+    def _run_retry(self, now: datetime) -> None:
+        """Run the retry that is due, and leave the loop in order after it:
+        the next retry later than this one, and no scheduled stop gone by."""
+        stop_event, stop_at = self._next_stop(now)
+        if stop_at and self._fire_key("STOP", stop_at) == self._last_fired_key:
+            stop_event = None                 # that one has fired already
+        handover = self.next_start is not None
+        self.retry_at = None                  # the retry sets its own next try
+        try:
+            if handover:
+                self.retry_handover()
+            else:
+                self.retry_ending()
+        except Exception as exc:  # noqa: BLE001 -- back off, whatever it was
+            log.exception("Error in retry: %s", exc)
+            if self.retry_at is None:
+                self._schedule_retry("" if handover else "Ending the old broadcast")
+
+        if stop_event and datetime.now(timezone.utc) >= stop_at:
+            # A stop came due while the retry was still running, and the loop
+            # only looks ahead. Do it now; its START follows from it.
+            log.warning("The stop due at %s went by during a retry; doing it now",
+                        stop_at.strftime("%H:%M:%S UTC"))
+            self._last_fired_key = self._fire_key("STOP", stop_at)
+            self.stop_current_stream()
+            self.create_next_stream(stop_event.original_start_time, stop_at)
 
     # Longest single idle sleep. Bounds clock-drift exposure and gives a
     # heartbeat log line ~twice an hour, while keeping wake-ups minimal.
@@ -1340,8 +1694,8 @@ class StreamScheduler:
         while True:
             try:
                 now = datetime.now(timezone.utc)
-                if self.next_start and self.retry_at and now >= self.retry_at:
-                    self.retry_handover()
+                if self.retry_at and now >= self.retry_at:
+                    self._run_retry(now)
                     continue
 
                 event, when = self.next_event(now)
@@ -1372,7 +1726,7 @@ class StreamScheduler:
 
                 if event.event_type == "STOP":
                     self.stop_current_stream()
-                    self.create_next_stream(event.original_start_time)
+                    self.create_next_stream(event.original_start_time, when)
                 elif self.next_start is None:
                     log.warning("START fired but no broadcast was prepared")
                 elif self.setup_done or self._attempt_setup():
